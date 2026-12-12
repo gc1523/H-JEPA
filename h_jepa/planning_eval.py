@@ -310,6 +310,17 @@ def pop_solve_records(solver) -> list:
     return records
 
 
+def pop_subgoal_records(solver, episode_successes, first_task: int = 0) -> list:
+    """Subgoal reliability log (hierarchical_plan_config.log_subgoals), tagged with each
+    record's task index and its episode's outcome. Empty unless logging is on."""
+    pop = getattr(solver, "pop_subgoal_records", None)
+    records = pop() if pop is not None else []
+    for r in records:
+        r["task"] = first_task + r["env"]
+        r["episode_success"] = bool(episode_successes[r["env"]])
+    return records
+
+
 def _run_chunked_eval(
     cfg: DictConfig,
     chunk_size: int,
@@ -362,6 +373,13 @@ def _run_chunked_eval(
             gen.manual_seed(seed + start)
         # shallow per-episode copies: evaluate_from_dataset reassigns their columns in place
         chunk = {**payload, "data": [dict(ep) for ep in payload["data"][start:end]], "episodes_idx": ep_idx[start:end]}
+        if cfg.eval.get("seed_envs", False):
+            # Seed each env's reset with seed + task index, so its stochastic dynamics (e.g. the
+            # FourRoom distractors) replay identically across runs and planner variants. The
+            # released evals leave env resets unseeded.
+            for i, ep in enumerate(chunk["data"]):
+                ep["seed"] = torch.full((len(ep[payload["columns"][0]]),), int(cfg.seed) + start + i)
+            chunk["columns"] = [*payload["columns"], "seed"]
         world = swm.World(**{**world_cfg, "num_envs": end - start}, image_shape=image_shape)
         try:
             world.set_policy(policy)
@@ -383,6 +401,9 @@ def _run_chunked_eval(
         finally:
             world.close()
         metrics["solve_records"] = pop_solve_records(getattr(policy, "solver", None))
+        metrics["subgoal_records"] = pop_subgoal_records(
+            getattr(policy, "solver", None), metrics["episode_successes"], first_task=start
+        )
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(_serialize_metrics(metrics)))
         os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
@@ -412,6 +433,9 @@ def _run_chunked_eval(
     solve_records = [r for c in chunks for r in c["solve_records"]]
     if solve_records:
         (results_dir / "planning_compute.json").write_text(json.dumps(solve_records))
+    subgoal_records = [r for c in chunks for r in c.get("subgoal_records", [])]
+    if subgoal_records:
+        (results_dir / "planning_subgoals.json").write_text(json.dumps(subgoal_records))
     return metrics_to_save
 
 
@@ -527,6 +551,14 @@ def run_planning_eval(
         import json
         (resolved_results_dir / "planning_compute.json").write_text(
             json.dumps(solve_records)
+        )
+    subgoal_records = pop_subgoal_records(
+        getattr(policy, "solver", None), np.asarray(metrics["episode_successes"])
+    )
+    if subgoal_records:
+        import json
+        (resolved_results_dir / "planning_subgoals.json").write_text(
+            json.dumps(subgoal_records)
         )
 
     return metrics_to_save

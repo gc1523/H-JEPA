@@ -50,10 +50,14 @@ class HierarchicalPlanConfig:
         receding_horizon: Number of high-level steps to execute before re-planning.
         levels: Per-level planning configs, ordered from level 1 upward. Also
             exposed as ``level1``, ``level2``, ... attributes.
+        log_subgoals: Record every subgoal passed down a level boundary, with the
+            planners' cost diagnostics and how close the agent actually got to it.
+            Planning itself is unchanged.
     """
 
     receding_horizon: int
     levels: tuple[PlanConfig, ...] = ()
+    log_subgoals: bool = False
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')
@@ -397,6 +401,12 @@ class WorldModelPolicy(BasePolicy):
         assert hasattr(self, 'env'), 'Environment not set for the policy'
         assert 'pixels' in info_dict, "'pixels' must be provided in info_dict"
         assert 'goal' in info_dict, "'goal' must be provided in info_dict"
+
+        # Solvers that log the true environment state see it before preprocessing
+        # normalises it in place.
+        observe_raw_info = getattr(self.solver, 'observe_raw_info', None)
+        if observe_raw_info is not None:
+            observe_raw_info(info_dict)
 
         info_dict = self._prepare_info(info_dict)
 

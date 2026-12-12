@@ -1067,6 +1067,8 @@ class World:
 
         # get dataset info
         seeds = init_step.get('seed')
+        if seeds is not None:
+            seeds = [int(s) for s in seeds]  # gymnasium rejects numpy integer seeds
         # get dataset variation
         vkey = 'variation.'
         variations_dict = {

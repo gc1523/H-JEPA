@@ -307,6 +307,11 @@ class GradientSolver(torch.nn.Module):
         # --- Outer Loop: Iterate over batches ---
         per_env_iters = []
         per_env_time = []
+        # Per-env cost statistics, read off costs the solve computes anyway (no extra
+        # forward passes); used to study how well the planner expects to reach its goal.
+        diagnostics = {k: [] for k in (
+            'init_cost_min', 'init_cost_mean', 'final_cost_min', 'final_cost_median', 'final_cost_std',
+        )}
         for start_idx in range(0, total_envs, batch_size):
             end_idx = min(start_idx + batch_size, total_envs)
             current_bs = end_idx - start_idx
@@ -337,6 +342,10 @@ class GradientSolver(torch.nn.Module):
                 costs = self.model.get_cost(current_info, batch_init)
                 for k in ('embed_0', 'goal_embed_0'):  # encode the observation and goal once per solve
                     expanded_infos.setdefault(k, current_info[k])
+                if step == 0:
+                    init_costs = costs.detach()
+                    diagnostics['init_cost_min'].extend(init_costs.min(dim=1).values.tolist())
+                    diagnostics['init_cost_mean'].extend(init_costs.mean(dim=1).tolist())
 
                 assert isinstance(costs, torch.Tensor), (
                     f'Got {type(costs)} cost, expect torch.Tensor'
@@ -405,6 +414,10 @@ class GradientSolver(torch.nn.Module):
                 final_info['intermediate_cost_weight'] = intermediate_cost_weight
                 final_costs = self.model.get_cost(final_info, batch_init)
 
+            diagnostics['final_cost_min'].extend(final_costs.min(dim=1).values.tolist())
+            diagnostics['final_cost_median'].extend(final_costs.median(dim=1).values.tolist())
+            diagnostics['final_cost_std'].extend(final_costs.std(dim=1, unbiased=False).tolist())
+
             top_idx = torch.argsort(final_costs, dim=1)[:, 0]
             batch_indices = torch.arange(current_bs, device=batch_init.device)
 
@@ -419,6 +432,7 @@ class GradientSolver(torch.nn.Module):
         outputs['predictions'] = self._rollout_final_actions(
             info_dict, outputs['actions']
         )
+        outputs['diagnostics'] = {**diagnostics, 'n_iters': per_env_iters}
         end_time = time.time()
         print(
             f'GradientSolver.solve completed in {end_time - start_time:.4f} seconds.'

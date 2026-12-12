@@ -39,6 +39,7 @@ def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConf
     return swm.HierarchicalPlanConfig(
         receding_horizon=receding_horizon,
         levels=tuple(_build_level(f'level{level}') for level in range(1, num_levels + 1)),
+        log_subgoals=bool(hp_cfg.get('log_subgoals', False)),
     )
 
 

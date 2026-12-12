@@ -54,6 +54,13 @@ class HierarchicalSolver:
         self._action_dim: int | None = None
         self._config: Any = None
 
+        # Subgoal reliability log (config.log_subgoals): finished records, and the subgoals
+        # still being tracked against later observations as (record, subgoal latent, lower
+        # plan's predicted latent at the checkpoint or None).
+        self.subgoal_records: list[dict] = []
+        self._pending_subgoals: list[tuple[dict, torch.Tensor, torch.Tensor | None]] = []
+        self._raw_state: dict[str, np.ndarray] = {}
+
     def configure(self, *, action_space: gym.Space, n_envs: int, config: Any) -> None:
         """Configure all child solvers with shared environment settings."""
         self._n_envs = n_envs
@@ -117,10 +124,15 @@ class HierarchicalSolver:
         )
         obs_embeddings = self._encode_all_levels(info_dict=info_dict, key='pixels')
         goal_embeddings = self._encode_all_levels(info_dict=info_dict, key='goal')
+        log_subgoals = bool(getattr(self._config, 'log_subgoals', False))
+        if log_subgoals:
+            self._track_pending_subgoals(obs_embeddings, steps_taken)
+        upper_horizon = None
 
         for level in range(len(self.level_models), 0, -1):
             level_cfg = self._level_plan_config(level)
             planning_horizon = horizon_schedules[level][call_idx]
+            handed_down = None
 
             if level > 1 and planning_horizon == 1:
                 # A one-step upper plan produces no useful subgoal for the lower
@@ -182,6 +194,12 @@ class HierarchicalSolver:
                 level_info['goal_embed_0'] = next_goal
                 level_info['goal_action'] = next_action
                 level_info['goal_embed_0_in_upper_space'] = True
+                handed_down = {
+                    'subgoal': next_goal,
+                    'first_pred_idx': first_pred_idx,
+                    'anchored': this_level_anchored,
+                    'upper_diagnostics': result.get('diagnostics', {}),
+                }
 
             # num_subgoals, upper JEPA stride, and planning_horizon are coupled:
             # after stride-subsampling the level-N rollout (T+1 frames → ceil((T+1)/stride))
@@ -208,12 +226,162 @@ class HierarchicalSolver:
                 steps_taken=steps_taken,
                 eval_budget=eval_budget,
             )
+            if log_subgoals and handed_down is not None:
+                self._record_subgoal(
+                    level=level,
+                    handed_down=handed_down,
+                    lower_diagnostics=result.get('diagnostics', {}),
+                    lower_predictions=result['predictions']['predicted_embed_0'],
+                    obs_embeddings=obs_embeddings,
+                    steps_taken=steps_taken,
+                    call_idx=call_idx,
+                    horizons=(planning_horizon, upper_horizon),
+                )
             upper_anchored = this_level_anchored
             skipped_goal_level = None
             subgoal_latents = result['predictions']['predicted_embed_0']
             subgoal_actions = result['actions']
+            upper_horizon = planning_horizon
 
         return {'actions': result['actions']}
+
+    # True environment state logged with each subgoal (whichever keys the env provides).
+    RAW_STATE_KEYS = ('xy', 'goal_xy', 'qpos', 'distractor_xy')
+
+    def observe_raw_info(self, info_dict: dict) -> None:
+        """Keep the latest unnormalised env state (called by the policy every step)."""
+        if not getattr(self._config, 'log_subgoals', False):
+            return
+        self._raw_state = {}
+        for key in self.RAW_STATE_KEYS:
+            if key in info_dict:
+                value = np.asarray(info_dict[key], dtype=np.float64)
+                self._raw_state[key] = value[:, -1] if value.ndim >= 3 else value  # drop history
+
+    def _raw_state_of(self, env: int) -> dict[str, list]:
+        return {key: value[env].tolist() for key, value in self._raw_state.items()}
+
+    def _env_steps_per_step(self, level: int) -> int:
+        """Environment steps covered by one planning step at ``level``."""
+        steps = int(self._level_plan_config(1).action_block)
+        for upper in range(2, level + 1):
+            steps *= int(getattr(self.level_models[upper - 1], 'temporal_stride', 1))
+        return steps
+
+    def _lower_prediction_up(
+        self,
+        level: int,
+        predictions: torch.Tensor,
+        steps: int,
+        device: torch.device,
+    ) -> torch.Tensor | None:
+        """The level-``level`` plan's predicted latent ``steps`` environment steps ahead,
+        encoded up to level ``level + 1``; None if no predicted frame falls exactly there."""
+        idx, rem = divmod(steps, self._env_steps_per_step(level))
+        if rem or idx >= predictions.shape[1]:
+            return None
+        frame = predictions[:, idx:idx + 1].to(device).unsqueeze(1)  # (n_envs, 1 sample, 1 frame, D)
+        with torch.no_grad():
+            up, _ = self.level_solvers[level].model._project_to_goal_space(
+                frame, None, use_upper_space=True, dense=True, goal_level=level + 1,
+            )
+        return up[:, 0, -1]
+
+    def _record_subgoal(
+        self,
+        *,
+        level: int,
+        handed_down: dict,
+        lower_diagnostics: dict,
+        lower_predictions: torch.Tensor,
+        obs_embeddings: dict[str, torch.Tensor],
+        steps_taken: int,
+        call_idx: int,
+        horizons: tuple[int, int],
+    ) -> None:
+        """Start tracking the subgoal level ``level + 1`` just handed to ``level``.
+
+        Distances are summed squared errors in level ``level + 1``'s latent space, the space
+        (and scale) of the lower planner's own cost. Only the nearest subgoal is tracked
+        when the upper level passes down several.
+
+        The checkpoint is the first planner call at which the subgoal can be judged: its due
+        step, or the next replan if that comes first (the subgoal is replaced there). The
+        lower plan's predicted state at the checkpoint gives the distance it expects to the
+        subgoal, and later the tracking error between that prediction and where the agent is.
+        """
+        upper = level + 1
+        start = obs_embeddings[f'embed_{upper}'][:, -1].detach()
+        subgoal = handed_down['subgoal'][:, 0].detach().to(start.device)  # (n_envs, D)
+        start_dist = ((start - subgoal) ** 2).sum(dim=-1).tolist()
+        due_steps = handed_down['first_pred_idx'] * self._env_steps_per_step(upper)
+        checkpoint_steps = min(due_steps, self._replanning_interval())
+        predicted = self._lower_prediction_up(level, lower_predictions, checkpoint_steps, start.device)
+        predicted_dist = (
+            ((predicted - subgoal) ** 2).sum(dim=-1).tolist()
+            if predicted is not None else [float('nan')] * subgoal.shape[0]
+        )
+        for env in range(subgoal.shape[0]):
+            record = {
+                'env': env,
+                'call_idx': int(call_idx),
+                'steps_taken': int(steps_taken),
+                'lower_level': level,
+                'upper_level': upper,
+                'lower_horizon': int(horizons[0]),
+                'upper_horizon': int(horizons[1]),
+                'due_steps': int(due_steps),
+                'checkpoint_steps': int(checkpoint_steps),
+                'anchored': bool(handed_down['anchored']),
+                'start_dist': start_dist[env],
+                'predicted_checkpoint_dist': predicted_dist[env],
+                **{f'lower_{k}': v[env] for k, v in lower_diagnostics.items()},
+                **{f'upper_{k}': v[env] for k, v in handed_down['upper_diagnostics'].items()},
+                'realised': {},  # env steps since the subgoal was set -> distance to it
+                'tracking_error': float('nan'),  # checkpoint: actual vs lower plan's prediction
+                'state': {0: self._raw_state_of(env)},  # env steps since set -> true env state
+            }
+            self._pending_subgoals.append(
+                (record, subgoal[env], None if predicted is None else predicted[env])
+            )
+
+    def _track_pending_subgoals(
+        self,
+        obs_embeddings: dict[str, torch.Tensor],
+        steps_taken: int,
+    ) -> None:
+        """Measure each tracked subgoal against the current observation.
+
+        A subgoal is tracked until one replanning interval past its due step, so the
+        record holds the distance at (or just after) the moment it should be reached.
+        """
+        if steps_taken == 0:  # a new episode: earlier subgoals can no longer be reached
+            self._flush_pending_subgoals()
+            return
+
+        still_pending = []
+        for record, subgoal, predicted in self._pending_subgoals:
+            elapsed = steps_taken - record['steps_taken']
+            current = obs_embeddings[f"embed_{record['upper_level']}"][record['env'], -1]
+            record['realised'][elapsed] = float(((current - subgoal) ** 2).sum())
+            record['state'][elapsed] = self._raw_state_of(record['env'])
+            if elapsed == record['checkpoint_steps'] and predicted is not None:
+                record['tracking_error'] = float(((current - predicted) ** 2).sum())
+            if elapsed < record['due_steps'] + self._replanning_interval():
+                still_pending.append((record, subgoal, predicted))
+            else:
+                self.subgoal_records.append(record)
+        self._pending_subgoals = still_pending
+
+    def _flush_pending_subgoals(self) -> None:
+        self.subgoal_records.extend(record for record, *_ in self._pending_subgoals)
+        self._pending_subgoals = []
+
+    def pop_subgoal_records(self) -> list[dict]:
+        """Return and clear the subgoal log, including subgoals still being tracked."""
+        self._flush_pending_subgoals()
+        records, self.subgoal_records = self.subgoal_records, []
+        return records
 
     def _level_plan_config(self, level: int) -> Any:
         """Return planning config for a specific hierarchy level."""
