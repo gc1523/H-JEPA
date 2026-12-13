@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Paired baseline vs subgoal-hold evals: one process per (env, variant, seed), all in parallel,
+# spread round-robin over the visible GPUs. Every run writes to $OUT/<env>/<variant>/seed<s>/
+# (eval_config.yaml, metrics.yaml, planning_*.json, chunks/) plus a log in $OUT/logs/.
+# A finished task is skipped on rerun, so rerunning the script resumes interrupted runs.
+#
+# Usage (from the repo root, venv active so HJEPA_HOME is set):
+#   bash h_jepa/scripts/run_hold_experiments.sh                    # everything below
+#   ENVS="ant" VARIANTS="baseline hold_progress" bash h_jepa/scripts/run_hold_experiments.sh
+# Compare afterwards, e.g.:
+#   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
+set -euo pipefail
+
+OUT=${OUT:-$HOME/hold_results}
+ENVS=${ENVS:-"ant fourroom"}
+SEEDS=${SEEDS:-"42 43 44"}
+VARIANTS=${VARIANTS:-"baseline hold_time hold_progress hold_min"}
+: "${HJEPA_HOME:?activate the venv (sets HJEPA_HOME) first}"
+
+# Common to every run: seeded env resets (needed for paired comparisons) and the subgoal log.
+COMMON="+eval.seed_envs=true +hierarchical_plan_config.log_subgoals=true"
+HOLD="+hierarchical_plan_config.subgoal_hold.enabled=true"
+
+variant_overrides() {
+  case "$1" in
+    baseline)      echo "" ;;                                                        # unchanged planner
+    hold_time)     echo "$HOLD" ;;                                                   # #3 only
+    hold_progress) echo "$HOLD +hierarchical_plan_config.horizon_schedule=progress" ;; # #3 + #4
+    hold_min)      echo "$HOLD +hierarchical_plan_config.horizon_schedule=min" ;;    # #3 + #4 (min form)
+    *) echo "unknown variant $1" >&2; exit 1 ;;
+  esac
+}
+
+N_GPUS=$(nvidia-smi -L | wc -l)
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
+mkdir -p "$OUT/logs"
+echo "writing to $OUT on $N_GPUS GPUs"
+
+i=0
+for env in $ENVS; do
+  for variant in $VARIANTS; do
+    for seed in $SEEDS; do
+      dir="$OUT/$env/$variant/seed$seed"
+      log="$OUT/logs/${env}_${variant}_seed${seed}.log"
+      ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l3/seed$seed/${env}_hjepa_l3_object.ckpt"
+      gpu=$((i % N_GPUS)); i=$((i + 1))
+      (
+        cd "$REPO/h_jepa"
+        CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl python eval.py --config-name "${env}_l3" \
+          seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") \
+          > "$log" 2>&1 \
+          && echo "done   $env $variant seed$seed" \
+          || echo "FAILED $env $variant seed$seed (see $log)"
+      ) &
+    done
+  done
+done
+wait
+echo "all runs finished; results in $OUT"

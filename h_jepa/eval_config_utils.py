@@ -40,6 +40,33 @@ def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConf
         receding_horizon=receding_horizon,
         levels=tuple(_build_level(f'level{level}') for level in range(1, num_levels + 1)),
         log_subgoals=bool(hp_cfg.get('log_subgoals', False)),
+        subgoal_hold=_build_subgoal_hold_config(hp_cfg.get('subgoal_hold', None)),
+        horizon_schedule=str(hp_cfg.get('horizon_schedule', 'time')),
+    )
+
+
+def _build_subgoal_hold_config(hold_cfg: DictConfig | None) -> swm.SubgoalHoldConfig:
+    """Build SubgoalHoldConfig; missing keys keep the dataclass defaults."""
+    if hold_cfg is None:
+        return swm.SubgoalHoldConfig()
+    default = swm.SubgoalHoldConfig()
+
+    def opt(key, cast):
+        value = hold_cfg.get(key, getattr(default, key))
+        return None if value is None else cast(value)
+
+    return swm.SubgoalHoldConfig(
+        enabled=bool(hold_cfg.get('enabled', default.enabled)),
+        levels=tuple(int(level) for level in hold_cfg.get('levels', default.levels)),
+        release_rule=str(hold_cfg.get('release_rule', default.release_rule)),
+        patience=int(hold_cfg.get('patience', default.patience)),
+        min_improvement=float(hold_cfg.get('min_improvement', default.min_improvement)),
+        reach_ratio=opt('reach_ratio', float),
+        reach_test=str(hold_cfg.get('reach_test', default.reach_test)),
+        predict_lookahead_calls=int(hold_cfg.get('predict_lookahead_calls', default.predict_lookahead_calls)),
+        stall_window=opt('stall_window', int),
+        stall_min_progress=float(hold_cfg.get('stall_min_progress', default.stall_min_progress)),
+        max_hold_factor=opt('max_hold_factor', float),
     )
 
 

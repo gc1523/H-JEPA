@@ -16,6 +16,9 @@ from stable_worldmodel.solver.solver import (
     planning_call_index,
     decreasing_horizon_schedule,
 )
+from subgoal_hold import SubgoalHold
+
+HORIZON_SCHEDULES = ('time', 'progress', 'min')
 
 
 def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
@@ -60,12 +63,30 @@ class HierarchicalSolver:
         self.subgoal_records: list[dict] = []
         self._pending_subgoals: list[tuple[dict, torch.Tensor, torch.Tensor | None]] = []
         self._raw_state: dict[str, np.ndarray] = {}
+        self._hold: SubgoalHold | None = None  # config.subgoal_hold.enabled
 
     def configure(self, *, action_space: gym.Space, n_envs: int, config: Any) -> None:
         """Configure all child solvers with shared environment settings."""
         self._n_envs = n_envs
         self._config = config
         self._action_dim = int(np.prod(action_space.shape[1:]))
+
+        hold_cfg = getattr(config, 'subgoal_hold', None)
+        mode = getattr(config, 'horizon_schedule', 'time')
+        if mode not in HORIZON_SCHEDULES:
+            raise ValueError(f'horizon_schedule must be one of {HORIZON_SCHEDULES}, got {mode!r}.')
+        if hold_cfg is not None and hold_cfg.enabled:
+            top = len(self.level_models)
+            bad = [level for level in hold_cfg.levels if level > top]
+            if bad:
+                raise ValueError(f'subgoal_hold.levels {bad} exceed the {top} model levels.')
+            # A held subgoal is the upper plan's first prediction: one upper step ahead.
+            due = {level: self._env_steps_per_step(level) for level in hold_cfg.levels}
+            self._hold = SubgoalHold(hold_cfg, n_envs=n_envs, due_steps=due)
+        else:
+            if mode != 'time':
+                raise ValueError(f"horizon_schedule={mode!r} needs subgoal_hold.enabled (it counts reached subgoals).")
+            self._hold = None
 
         for level in sorted(self.level_solvers):
             self.level_solvers[level].configure(
@@ -109,14 +130,15 @@ class HierarchicalSolver:
             ``horizon_one_goal_cost_space='upper'``, at the highest of them;
           - the level above planned: its first predicted latent (and macro-action), measured in
             the upper level's space.
+
+        Horizons, skipping and goal sources are tracked per env. With the baseline config every
+        env agrees, so each level is one solve over all envs. With ``subgoal_hold`` (or a
+        per-env horizon schedule) envs can differ; each level is then solved once per group of
+        envs that share a horizon and goal source, and a held level is not solved at all for
+        envs that keep their subgoal (nor are the levels above it).
         """
-        subgoal_latents = None
-        subgoal_actions = None
-        skipped_goal_level = None
-        # Tracks whether the level above was anchored to the true goal at its last step.
-        # True for the top level (trivially), and propagates down only when the substitution
-        # is performed — so lower levels only anchor when the entire chain above is consistent.
-        upper_anchored = True
+        n = self._n_envs
+        top = len(self.level_models)
         horizon_schedules = self._horizon_schedules(eval_budget=eval_budget)
         call_idx = planning_call_index(
             replanning_interval=self._replanning_interval(),
@@ -127,123 +149,360 @@ class HierarchicalSolver:
         log_subgoals = bool(getattr(self._config, 'log_subgoals', False))
         if log_subgoals:
             self._track_pending_subgoals(obs_embeddings, steps_taken)
-        upper_horizon = None
 
-        for level in range(len(self.level_models), 0, -1):
+        hold = self._hold
+        keep: dict[int, np.ndarray] = {}
+        if hold is not None:
+            if steps_taken == 0:
+                hold.reset()
+            keep = hold.check(obs_embeddings, steps_taken)
+        horizons = {
+            level: self._level_horizons(level, horizon_schedules, call_idx)
+            for level in range(1, top + 1)
+        }
+        if hold is not None:
+            keep = hold.finalise(keep, horizons, steps_taken)
+
+        # Per-env state carried down the hierarchy.
+        handoff = None  # subgoals from the level above (see _handoff_from_groups)
+        # Highest consecutively skipped level whose real goal the next planned level aims at
+        # (horizon_one_goal_cost_space='upper'); 0 = none.
+        skipped_goal_level = np.zeros(n, dtype=int)
+        level1_groups = []
+
+        for level in range(top, 0, -1):
             level_cfg = self._level_plan_config(level)
-            planning_horizon = horizon_schedules[level][call_idx]
-            handed_down = None
+            level_h = horizons[level]
+            kept = keep.get(level, np.zeros(n, dtype=bool))
+            # A held level below keeps its subgoal, so this level's plan would not be used.
+            idle = np.zeros(n, dtype=bool)
+            for held_level, held_keep in keep.items():
+                if held_level < level:
+                    idle |= held_keep
+            skip = (level_h == 1) if level > 1 else np.zeros(n, dtype=bool)
+            has_sub = handoff['has'] if handoff is not None else np.zeros(n, dtype=bool)
 
-            if level > 1 and planning_horizon == 1:
-                # A one-step upper plan produces no useful subgoal for the lower
-                # level, so skip that solve and pass through an actual goal.
-                # 'upper' keeps the goal of the highest skipped level so a chain of
-                # skipped levels projects the lower plan all the way up to it.
-                skipped_goal_level = (
-                    (skipped_goal_level or level)
-                    if level_cfg.horizon_one_goal_cost_space == 'upper' else None
+            # A one-step upper plan produces no useful subgoal for the lower level, so skip
+            # that solve and pass through an actual goal. 'upper' keeps the goal of the
+            # highest skipped level so a chain of skipped levels projects the lower plan all
+            # the way up to it.
+            if level_cfg.horizon_one_goal_cost_space == 'upper':
+                skipped_goal_level = np.where(
+                    skip, np.where(skipped_goal_level > 0, skipped_goal_level, level), skipped_goal_level,
                 )
-                subgoal_latents = None
-                subgoal_actions = None
-                continue
-
-            level_info = dict(info_dict)
-            level_info['embed_0'] = obs_embeddings[f'embed_{level}']
-            level_info['action_cost_weight'] = level_cfg.action_cost_weight
-
-            if subgoal_latents is None:
-                # No plan from the level above: this is the top level, or every level above
-                # was skipped (horizon 1). Aim at the real goal. It is measured at this level,
-                # unless skipped levels with horizon_one_goal_cost_space='upper' passed down a
-                # higher level; then every predicted step is encoded up to that level
-                # (stride 1) and compared with the real goal there. This is also how the
-                # _project configs measure level-1 cost in a level-k latent.
-                goal_level = skipped_goal_level or level
-                level_info['goal_embed_0'] = goal_embeddings[f'embed_{goal_level}']
-                level_info['goal_embed_0_level'] = goal_level
-                level_info['goal_embed_0_in_upper_space'] = goal_level > level
-                level_info['dense_upper_goal_projection'] = goal_level > level
-                this_level_anchored = True
             else:
-                # The level above planned: follow its plan. The goal is its first predicted
-                # latent (the next waypoint), compared in the upper level's latent space after
-                # encoding this level's predictions at the upper level's stride. The upper
-                # plan's first macro-action is also a target (used when action_cost_weight > 0).
-                num_subgoals = self._level_plan_config(level + 1).num_subgoals
-                first_pred_idx = 1 if subgoal_latents.shape[1] > 1 else 0
-                first_action_idx = max(0, first_pred_idx - 1)
-                includes_last = (first_pred_idx + num_subgoals >= subgoal_latents.shape[1])
-                next_goal = subgoal_latents[:, first_pred_idx:first_pred_idx + num_subgoals].clone()
-                next_action = subgoal_actions[
-                    :,
-                    first_action_idx:first_action_idx + num_subgoals,
-                ].clone()
-                if next_action.shape[1] != next_goal.shape[1]:
-                    raise ValueError(
-                        f"Level {level}: got {next_action.shape[1]} action "
-                        f"subgoals for {next_goal.shape[1]} state subgoals."
+                skipped_goal_level = np.where(skip, 0, skipped_goal_level)
+
+            solve_mask = ~skip & ~idle & ~kept
+            groups = []
+            for h in sorted(set(level_h[solve_mask].tolist())):
+                at_h = solve_mask & (level_h == h)
+                envs = np.flatnonzero(at_h & has_sub)
+                if envs.size:
+                    groups.append(self._solve_group(
+                        level, int(h), envs, info_dict, obs_embeddings, goal_embeddings,
+                        handoff=handoff, goal_level=None,
+                        steps_taken=steps_taken, eval_budget=eval_budget,
+                    ))
+                no_sub = at_h & ~has_sub
+                goal_levels = np.where(skipped_goal_level > 0, skipped_goal_level, level)
+                for goal_level in sorted(set(goal_levels[no_sub].tolist())):
+                    envs = np.flatnonzero(no_sub & (goal_levels == goal_level))
+                    groups.append(self._solve_group(
+                        level, int(h), envs, info_dict, obs_embeddings, goal_embeddings,
+                        handoff=None, goal_level=int(goal_level),
+                        steps_taken=steps_taken, eval_budget=eval_budget,
+                    ))
+
+            for group in groups:
+                if log_subgoals and group['handoff'] is not None:
+                    self._record_subgoal(
+                        level=level,
+                        envs=group['envs'],
+                        handoff=group['handoff'],
+                        lower_diagnostics=group['result'].get('diagnostics', {}),
+                        lower_predictions=group['result']['predictions']['predicted_embed_0'],
+                        obs_embeddings=obs_embeddings,
+                        steps_taken=steps_taken,
+                        call_idx=call_idx,
+                        lower_horizon=group['horizon'],
                     )
-                this_level_anchored = False
-                if includes_last and upper_anchored:
-                    # The upper planner's last prediction should converge to its goal,
-                    # so replace it with the ground truth goal embedding directly.
-                    # Only valid if the entire chain above is anchored — otherwise the
-                    # upper level was not optimizing toward goal_embeddings[level+1].
-                    next_goal[:, -1] = goal_embeddings[f'embed_{level + 1}'].squeeze(1)
-                    this_level_anchored = True
-                level_info['goal_embed_0'] = next_goal
-                level_info['goal_action'] = next_action
-                level_info['goal_embed_0_in_upper_space'] = True
-                handed_down = {
-                    'subgoal': next_goal,
-                    'first_pred_idx': first_pred_idx,
-                    'anchored': this_level_anchored,
-                    'upper_diagnostics': result.get('diagnostics', {}),
-                }
+                if hold is not None and group['handoff'] is not None:
+                    self._note_hold_predictions(level + 1, group, obs_embeddings)
 
-            # num_subgoals, upper JEPA stride, and planning_horizon are coupled:
-            # after stride-subsampling the level-N rollout (T+1 frames → ceil((T+1)/stride))
-            # and dropping the context frame, exactly ceil((T+1)/stride)-1 frames remain to
-            # compare against the subgoals. If num_subgoals doesn't match, criterion's
-            # expand_as either crashes or — if cost_last_n accidentally equals num_subgoals —
-            # silently compares the wrong temporal positions.
-            goal_emb = level_info.get('goal_embed_0')
-            if (
-                level_info.get('goal_embed_0_in_upper_space', False)
-                and torch.is_tensor(goal_emb)
-                and goal_emb.shape[-2] > 1
-            ):
-                _stride = self.level_solvers[level].model.upper_models[0].temporal_stride
-                _expected = (planning_horizon + _stride) // _stride - 1
-                assert goal_emb.shape[-2] == _expected, (
-                    f'Level {level}: {goal_emb.shape[-2]} subgoals but upper temporal_stride={_stride} '
-                    f'with planning_horizon={planning_horizon} expects {_expected}'
-                )
+            solved = np.zeros(n, dtype=bool)
+            for group in groups:
+                solved[group['envs']] = True
+            skipped_goal_level = np.where(solved | kept, 0, skipped_goal_level)
 
-            result = self.level_solvers[level].solve(
-                info_dict=level_info,
-                planning_horizon=planning_horizon,
-                steps_taken=steps_taken,
-                eval_budget=eval_budget,
+            if level == 1:
+                level1_groups = groups
+                break
+            handoff = self._handoff_from_groups(
+                level, groups, kept, goal_embeddings, obs_embeddings, steps_taken,
             )
-            if log_subgoals and handed_down is not None:
-                self._record_subgoal(
-                    level=level,
-                    handed_down=handed_down,
-                    lower_diagnostics=result.get('diagnostics', {}),
-                    lower_predictions=result['predictions']['predicted_embed_0'],
-                    obs_embeddings=obs_embeddings,
-                    steps_taken=steps_taken,
-                    call_idx=call_idx,
-                    horizons=(planning_horizon, upper_horizon),
-                )
-            upper_anchored = this_level_anchored
-            skipped_goal_level = None
-            subgoal_latents = result['predictions']['predicted_embed_0']
-            subgoal_actions = result['actions']
-            upper_horizon = planning_horizon
 
-        return {'actions': result['actions']}
+        return {'actions': self._merge_actions(level1_groups)}
+
+    def _level_horizons(
+        self,
+        level: int,
+        horizon_schedules: dict[int, list[int]],
+        call_idx: int,
+    ) -> np.ndarray:
+        """This call's planning horizon at ``level`` for every env.
+
+        'time' (baseline): the per-call timetable. For held levels, 'progress' uses the
+        starting horizon minus subgoals reached (min 1), but still drops to 1 wherever the
+        timetable does, so the planner aims straight at the goal at the end of the budget
+        (progress = the fraction of distance closed on each released subgoal, summed);
+        'min' takes the smaller of timetable and progress.
+        """
+        timetable = int(horizon_schedules[level][call_idx])
+        horizons = np.full(self._n_envs, timetable, dtype=int)
+        mode = getattr(self._config, 'horizon_schedule', 'time')
+        if mode == 'time' or self._hold is None or level not in self._hold.levels:
+            return horizons
+        progress = np.maximum(
+            1, np.ceil(int(horizon_schedules[level][0]) - self._hold.consumed[level] - 1e-9).astype(int),
+        )
+        if mode == 'progress':
+            return np.where(timetable == 1, 1, progress)
+        return np.minimum(horizons, progress)  # 'min'
+
+    def _solve_group(
+        self,
+        level: int,
+        planning_horizon: int,
+        envs: np.ndarray,
+        info_dict: dict,
+        obs_embeddings: dict[str, torch.Tensor],
+        goal_embeddings: dict[str, torch.Tensor],
+        *,
+        handoff: dict | None,
+        goal_level: int | None,
+        steps_taken: int,
+        eval_budget: int,
+    ) -> dict:
+        """Solve ``level`` for the envs ``envs``, which share a horizon and a goal source:
+        the level above's subgoals (``handoff``) or the real goal at ``goal_level``."""
+        level_cfg = self._level_plan_config(level)
+        level_info = dict(info_dict)
+        level_info['embed_0'] = obs_embeddings[f'embed_{level}']
+        level_info['action_cost_weight'] = level_cfg.action_cost_weight
+
+        if handoff is None:
+            # No plan from the level above: this is the top level, or every level above
+            # was skipped (horizon 1). Aim at the real goal. It is measured at this level,
+            # unless skipped levels with horizon_one_goal_cost_space='upper' passed down a
+            # higher level; then every predicted step is encoded up to that level
+            # (stride 1) and compared with the real goal there. This is also how the
+            # _project configs measure level-1 cost in a level-k latent.
+            level_info['goal_embed_0'] = goal_embeddings[f'embed_{goal_level}']
+            level_info['goal_embed_0_level'] = goal_level
+            level_info['goal_embed_0_in_upper_space'] = goal_level > level
+            level_info['dense_upper_goal_projection'] = goal_level > level
+            anchored = np.ones(len(envs), dtype=bool)
+        else:
+            # The level above planned (or holds a subgoal): follow it. The goal is its next
+            # predicted latent (the next waypoint), compared in the upper level's latent
+            # space after encoding this level's predictions at the upper level's stride.
+            # The upper plan's macro-action is also a target (used when action_cost_weight > 0).
+            level_info['goal_embed_0'] = handoff['goal']
+            level_info['goal_action'] = handoff['action']
+            level_info['goal_embed_0_in_upper_space'] = True
+            anchored = handoff['anchored'][envs]
+
+        # num_subgoals, upper JEPA stride, and planning_horizon are coupled:
+        # after stride-subsampling the level-N rollout (T+1 frames → ceil((T+1)/stride))
+        # and dropping the context frame, exactly ceil((T+1)/stride)-1 frames remain to
+        # compare against the subgoals. If num_subgoals doesn't match, criterion's
+        # expand_as either crashes or — if cost_last_n accidentally equals num_subgoals —
+        # silently compares the wrong temporal positions.
+        goal_emb = level_info.get('goal_embed_0')
+        if (
+            level_info.get('goal_embed_0_in_upper_space', False)
+            and torch.is_tensor(goal_emb)
+            and goal_emb.shape[-2] > 1
+        ):
+            _stride = self.level_solvers[level].model.upper_models[0].temporal_stride
+            _expected = (planning_horizon + _stride) // _stride - 1
+            assert goal_emb.shape[-2] == _expected, (
+                f'Level {level}: {goal_emb.shape[-2]} subgoals but upper temporal_stride={_stride} '
+                f'with planning_horizon={planning_horizon} expects {_expected}'
+            )
+
+        all_envs = len(envs) == self._n_envs
+        result = self.level_solvers[level].solve(
+            info_dict=level_info,
+            planning_horizon=planning_horizon,
+            steps_taken=steps_taken,
+            eval_budget=eval_budget,
+            **({} if all_envs else {'active_envs': envs.tolist()}),
+        )
+        return {
+            'envs': envs,
+            'horizon': planning_horizon,
+            'result': result,
+            'handoff': handoff,     # where this group's goal came from (None: real goal)
+            'anchored': anchored,   # per group env: is this level's goal anchored to the real goal
+        }
+
+    def _handoff_from_groups(
+        self,
+        level: int,
+        groups: list[dict],
+        kept: np.ndarray,
+        goal_embeddings: dict[str, torch.Tensor],
+        obs_embeddings: dict[str, torch.Tensor],
+        steps_taken: int,
+    ) -> dict | None:
+        """Subgoals ``level`` hands to the level below, per env.
+
+        From each solved group: the plan's first predicted latent(s) and macro-action(s).
+        If that slice includes the plan's last prediction and this level's own goal was the
+        real goal (anchored), the last subgoal is replaced by the real goal's embedding.
+        From held subgoals (``kept``): the stored ones. Envs with neither get ``has=False``.
+        """
+        n = self._n_envs
+        parts = []  # (envs, goal, action, anchored, diagnostics, horizon, first_pred_idx)
+        num_subgoals = self._level_plan_config(level).num_subgoals
+        for group in groups:
+            envs = group['envs']
+            latents = group['result']['predictions']['predicted_embed_0']
+            actions = group['result']['actions']
+            first_pred_idx = 1 if latents.shape[1] > 1 else 0
+            first_action_idx = max(0, first_pred_idx - 1)
+            includes_last = first_pred_idx + num_subgoals >= latents.shape[1]
+            next_goal = latents[:, first_pred_idx:first_pred_idx + num_subgoals].clone()
+            next_action = actions[:, first_action_idx:first_action_idx + num_subgoals].clone()
+            if next_action.shape[1] != next_goal.shape[1]:
+                raise ValueError(
+                    f"Level {level - 1}: got {next_action.shape[1]} action "
+                    f"subgoals for {next_goal.shape[1]} state subgoals."
+                )
+            anchored = np.zeros(n, dtype=bool)
+            if includes_last:
+                # The upper planner's last prediction should converge to its goal, so
+                # replace it with the ground truth goal embedding directly. Only valid if
+                # the entire chain above is anchored — otherwise this level was not
+                # optimizing toward goal_embeddings[level].
+                anchored[envs] = group['anchored']
+                if anchored.all():
+                    next_goal[:, -1] = goal_embeddings[f'embed_{level}'].squeeze(1)
+                elif anchored.any():
+                    rows = torch.as_tensor(np.flatnonzero(anchored))
+                    next_goal[rows, -1] = (
+                        goal_embeddings[f'embed_{level}'].squeeze(1)[rows.to(goal_embeddings[f'embed_{level}'].device)]
+                        .to(next_goal.device)
+                    )
+            parts.append((envs, next_goal, next_action, anchored, group['result'].get('diagnostics', {}),
+                          group['horizon'], first_pred_idx))
+
+        hold = self._hold
+        held_here = hold is not None and level in hold.levels
+        if len(parts) == 1 and len(parts[0][0]) == n and not kept.any() and not held_here:
+            # Every env solved in one group and nothing to hold (always the case in the baseline).
+            envs, goal, action, anchored, diagnostics, horizon, first_pred_idx = parts[0]
+            return {
+                'has': np.ones(n, dtype=bool), 'goal': goal, 'action': action, 'anchored': anchored,
+                'diagnostics': {k: list(v) for k, v in diagnostics.items()},
+                'upper_horizon': np.full(n, horizon), 'first_pred_idx': np.full(n, first_pred_idx),
+                'age': np.zeros(n, dtype=int), 'held': np.zeros(n, dtype=bool),
+            }
+        if not parts and not kept.any():
+            return None
+
+        template = parts[0] if parts else None
+        if template is not None:
+            goal_shape, action_shape = template[1].shape[1:], template[2].shape[1:]
+            dtype, action_dtype = template[1].dtype, template[2].dtype
+        else:
+            env = int(np.flatnonzero(kept)[0])
+            goal_shape, action_shape = hold.stored(level, env)['goal'].shape, hold.stored(level, env)['action'].shape
+            dtype, action_dtype = hold.stored(level, env)['goal'].dtype, hold.stored(level, env)['action'].dtype
+        out = {
+            'has': np.zeros(n, dtype=bool),
+            'goal': torch.zeros((n, *goal_shape), dtype=dtype),
+            'action': torch.zeros((n, *action_shape), dtype=action_dtype),
+            'anchored': np.zeros(n, dtype=bool),
+            'diagnostics': {},
+            'upper_horizon': np.zeros(n, dtype=int),
+            'first_pred_idx': np.ones(n, dtype=int),
+            'age': np.zeros(n, dtype=int),
+            'held': np.zeros(n, dtype=bool),
+        }
+
+        def set_diag(env: int, diagnostics: dict, index: int) -> None:
+            for k, v in diagnostics.items():
+                out['diagnostics'].setdefault(k, [float('nan')] * n)[env] = v[index]
+
+        current = obs_embeddings[f'embed_{level}'][:, -1]
+        for envs, goal, action, anchored, diagnostics, horizon, first_pred_idx in parts:
+            for env in envs.tolist():
+                out['has'][env] = True
+                out['goal'][env] = goal[env]
+                out['action'][env] = action[env]
+                out['anchored'][env] = anchored[env]
+                out['upper_horizon'][env] = horizon
+                out['first_pred_idx'][env] = first_pred_idx
+                set_diag(env, diagnostics, env)
+                if held_here:
+                    hold.store(
+                        level, env, goal=goal[env], action=action[env], anchored=bool(anchored[env]),
+                        diagnostics={k: v[env] for k, v in diagnostics.items()},
+                        horizon=horizon, steps_taken=steps_taken, current=current[env],
+                    )
+                    out['held'][env] = True
+        for env in np.flatnonzero(kept).tolist():
+            state = hold.stored(level, env)
+            out['has'][env] = True
+            out['goal'][env] = state['goal']
+            out['action'][env] = state['action']
+            out['anchored'][env] = state['anchored']
+            out['upper_horizon'][env] = state['horizon']
+            out['age'][env] = steps_taken - state['set_step']
+            out['held'][env] = True
+            for k, v in state['diagnostics'].items():
+                out['diagnostics'].setdefault(k, [float('nan')] * n)[env] = v
+        return out
+
+    def _note_hold_predictions(self, held_level: int, group: dict, obs_embeddings: dict) -> None:
+        """For the 'predicted' reach test: where the plan just made by the level below a held
+        level expects to be, ``predict_lookahead_calls`` planner calls after the next one,
+        measured against the held subgoal."""
+        hold = self._hold
+        if (held_level not in hold.levels or hold.config.release_rule != 'ratio'
+                or hold.config.reach_test == 'observed'):
+            return
+        steps = (1 + hold.config.predict_lookahead_calls) * self._replanning_interval()
+        predictions = group['result']['predictions']['predicted_embed_0']
+        device = obs_embeddings[f'embed_{held_level}'].device
+        predicted = self._lower_prediction_up(held_level - 1, predictions, steps, device)
+        if predicted is None:
+            return
+        for env in group['envs'].tolist():
+            state = hold.stored(held_level, env)
+            if state is not None:
+                hold.note_prediction(
+                    held_level, env, float(((predicted[env].float().cpu() - state['goal'][0].float().cpu()) ** 2).sum().sqrt()),
+                )
+
+    def _merge_actions(self, groups: list[dict]) -> torch.Tensor:
+        """Level-1 actions for all envs from the level-1 solve groups."""
+        if len(groups) == 1:
+            return groups[0]['result']['actions']
+        if len({group['horizon'] for group in groups}) != 1:
+            raise ValueError('Level-1 groups must share one horizon.')
+        actions = groups[0]['result']['actions'].clone()
+        for group in groups[1:]:
+            rows = torch.as_tensor(group['envs'])
+            actions[rows] = group['result']['actions'][rows]
+        return actions
+
+    def pop_hold_events(self) -> list[dict]:
+        """Return and clear the subgoal-hold release log (empty unless subgoal_hold is on)."""
+        return [] if self._hold is None else self._hold.pop_events()
 
     # True environment state logged with each subgoal (whichever keys the env provides).
     RAW_STATE_KEYS = ('xy', 'goal_xy', 'qpos', 'distractor_xy')
@@ -291,15 +550,16 @@ class HierarchicalSolver:
         self,
         *,
         level: int,
-        handed_down: dict,
+        envs: np.ndarray,
+        handoff: dict,
         lower_diagnostics: dict,
         lower_predictions: torch.Tensor,
         obs_embeddings: dict[str, torch.Tensor],
         steps_taken: int,
         call_idx: int,
-        horizons: tuple[int, int],
+        lower_horizon: int,
     ) -> None:
-        """Start tracking the subgoal level ``level + 1`` just handed to ``level``.
+        """Start tracking the subgoals level ``level + 1`` just handed to ``level`` (for ``envs``).
 
         Distances are summed squared errors in level ``level + 1``'s latent space, the space
         (and scale) of the lower planner's own cost. Only the nearest subgoal is tracked
@@ -309,41 +569,47 @@ class HierarchicalSolver:
         step, or the next replan if that comes first (the subgoal is replaced there). The
         lower plan's predicted state at the checkpoint gives the distance it expects to the
         subgoal, and later the tracking error between that prediction and where the agent is.
+        With subgoal_hold, a held subgoal is handed down again at later calls: ``held`` marks
+        it and ``subgoal_age`` is the env steps since it was set (due/checkpoint are counted
+        from this call either way).
         """
         upper = level + 1
         start = obs_embeddings[f'embed_{upper}'][:, -1].detach()
-        subgoal = handed_down['subgoal'][:, 0].detach().to(start.device)  # (n_envs, D)
+        subgoal = handoff['goal'][:, 0].detach().to(start.device)  # (n_envs, D)
         start_dist = ((start - subgoal) ** 2).sum(dim=-1).tolist()
-        due_steps = handed_down['first_pred_idx'] * self._env_steps_per_step(upper)
-        checkpoint_steps = min(due_steps, self._replanning_interval())
-        predicted = self._lower_prediction_up(level, lower_predictions, checkpoint_steps, start.device)
-        predicted_dist = (
-            ((predicted - subgoal) ** 2).sum(dim=-1).tolist()
-            if predicted is not None else [float('nan')] * subgoal.shape[0]
-        )
-        for env in range(subgoal.shape[0]):
-            record = {
-                'env': env,
-                'call_idx': int(call_idx),
-                'steps_taken': int(steps_taken),
-                'lower_level': level,
-                'upper_level': upper,
-                'lower_horizon': int(horizons[0]),
-                'upper_horizon': int(horizons[1]),
-                'due_steps': int(due_steps),
-                'checkpoint_steps': int(checkpoint_steps),
-                'anchored': bool(handed_down['anchored']),
-                'start_dist': start_dist[env],
-                'predicted_checkpoint_dist': predicted_dist[env],
-                **{f'lower_{k}': v[env] for k, v in lower_diagnostics.items()},
-                **{f'upper_{k}': v[env] for k, v in handed_down['upper_diagnostics'].items()},
-                'realised': {},  # env steps since the subgoal was set -> distance to it
-                'tracking_error': float('nan'),  # checkpoint: actual vs lower plan's prediction
-                'state': {0: self._raw_state_of(env)},  # env steps since set -> true env state
-            }
-            self._pending_subgoals.append(
-                (record, subgoal[env], None if predicted is None else predicted[env])
+        for first_pred_idx in sorted(set(handoff['first_pred_idx'][envs].tolist())):
+            due_steps = int(first_pred_idx) * self._env_steps_per_step(upper)
+            checkpoint_steps = min(due_steps, self._replanning_interval())
+            predicted = self._lower_prediction_up(level, lower_predictions, checkpoint_steps, start.device)
+            predicted_dist = (
+                ((predicted - subgoal) ** 2).sum(dim=-1).tolist()
+                if predicted is not None else [float('nan')] * subgoal.shape[0]
             )
+            for env in envs[handoff['first_pred_idx'][envs] == first_pred_idx].tolist():
+                record = {
+                    'env': env,
+                    'call_idx': int(call_idx),
+                    'steps_taken': int(steps_taken),
+                    'lower_level': level,
+                    'upper_level': upper,
+                    'lower_horizon': int(lower_horizon),
+                    'upper_horizon': int(handoff['upper_horizon'][env]),
+                    'due_steps': int(due_steps),
+                    'checkpoint_steps': int(checkpoint_steps),
+                    'anchored': bool(handoff['anchored'][env]),
+                    'held': bool(handoff['held'][env]),
+                    'subgoal_age': int(handoff['age'][env]),
+                    'start_dist': start_dist[env],
+                    'predicted_checkpoint_dist': predicted_dist[env],
+                    **{f'lower_{k}': v[env] for k, v in lower_diagnostics.items()},
+                    **{f'upper_{k}': v[env] for k, v in handoff['diagnostics'].items()},
+                    'realised': {},  # env steps since the subgoal was set -> distance to it
+                    'tracking_error': float('nan'),  # checkpoint: actual vs lower plan's prediction
+                    'state': {0: self._raw_state_of(env)},  # env steps since set -> true env state
+                }
+                self._pending_subgoals.append(
+                    (record, subgoal[env], None if predicted is None else predicted[env])
+                )
 
     def _track_pending_subgoals(
         self,

@@ -43,6 +43,56 @@ class PlanConfig:
 
 
 @dataclass(frozen=True)
+class SubgoalHoldConfig:
+    """Hold an upper level's subgoal across planner calls until it is released.
+
+    While a level's subgoal is held, that level (and every level above it) is not
+    re-solved; the levels below keep replanning towards the held subgoal every call.
+    Distances are Euclidean, in the held level's latent space.
+
+    Attributes:
+        enabled: Master switch; False reproduces the baseline exactly.
+        levels: Upper levels whose subgoals are held (levels >= 2).
+        release_rule: 'plateau' (default): release once the distance to the subgoal has
+            not set a new best for ``patience`` calls in a row; uses only the episode's
+            own distances. 'ratio' (ablation): the reach_* and stall_* thresholds below.
+        patience: Plateau rule: calls without a new best distance before release.
+        min_improvement: Plateau rule: a new best must beat the old one by this fraction
+            (0.01 matches the gradient solver's early stopping).
+        max_hold_factor: Release as timed out once held for this multiple of the
+            subgoal's due time (one upper-level step), under either rule. None: never.
+
+        The rest apply to release_rule='ratio' only; each can be switched off (None).
+        Distances there are relative to the distance when the subgoal was set.
+        reach_ratio: Release as reached once the remaining distance is at most this
+            fraction of the starting distance. A larger value releases earlier,
+            while the agent is still moving towards the subgoal. None: never.
+        reach_test: How "reached" is judged: 'observed' (current distance),
+            'predicted' (the level below's last plan predicted reaching it within
+            ``predict_lookahead_calls`` more calls), or 'either'. 'predicted' is an
+            ablation only: the predicted frame is the one the lower planner minimised its
+            cost on, so it is biased low and releases at almost every call.
+        predict_lookahead_calls: Lookahead of the 'predicted' test, in planner calls.
+        stall_window: Release as stalled if the distance fell by less than
+            ``stall_min_progress`` (fraction of the starting distance) over the last
+            this-many planner calls. None: never.
+        stall_min_progress: See ``stall_window``.
+    """
+
+    enabled: bool = False
+    levels: tuple[int, ...] = (3,)
+    release_rule: str = 'plateau'
+    patience: int = 1
+    min_improvement: float = 0.01
+    reach_ratio: float | None = 0.3
+    reach_test: str = 'observed'
+    predict_lookahead_calls: int = 1
+    stall_window: int | None = 2
+    stall_min_progress: float = 0.05
+    max_hold_factor: float | None = 3.0
+
+
+@dataclass(frozen=True)
 class HierarchicalPlanConfig:
     """Configuration container for hierarchical MPC planning.
 
@@ -53,11 +103,20 @@ class HierarchicalPlanConfig:
         log_subgoals: Record every subgoal passed down a level boundary, with the
             planners' cost diagnostics and how close the agent actually got to it.
             Planning itself is unchanged.
+        subgoal_hold: Hold upper-level subgoals until reached (see SubgoalHoldConfig).
+        horizon_schedule: How held levels' horizons shrink. 'time': the fixed
+            per-call timetable (baseline). 'progress': starting horizon minus the
+            progress made on released subgoals (rounded up; release_rule 'plateau' adds
+            each subgoal's fraction of distance closed, 'ratio' adds 1 per reached
+            subgoal), switching to horizon 1 only where the timetable does.
+            'min': the smaller of the two. 'progress' and 'min' need subgoal_hold.
     """
 
     receding_horizon: int
     levels: tuple[PlanConfig, ...] = ()
     log_subgoals: bool = False
+    subgoal_hold: SubgoalHoldConfig = SubgoalHoldConfig()
+    horizon_schedule: str = 'time'
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')

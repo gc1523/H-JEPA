@@ -57,6 +57,8 @@ def load_run(path: str) -> dict:
         for record in chunk["solve_records"]:
             level = record["level"]
             for env, iters in enumerate(record["n_iters"]):
+                if iters == 0:  # env not solved in this call (subgoal_hold: partial solve)
+                    continue
                 task = tasks[start + env]
                 task["rollout_steps"][level] = (
                     task["rollout_steps"].get(level, 0) + record["num_samples"] * record["horizon"] * iters

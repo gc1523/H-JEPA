@@ -321,6 +321,17 @@ def pop_subgoal_records(solver, episode_successes, first_task: int = 0) -> list:
     return records
 
 
+def pop_hold_events(solver, episode_successes, first_task: int = 0) -> list:
+    """Subgoal-hold release log (hierarchical_plan_config.subgoal_hold), tagged like
+    pop_subgoal_records. Empty unless holding is on."""
+    pop = getattr(solver, "pop_hold_events", None)
+    events = pop() if pop is not None else []
+    for e in events:
+        e["task"] = first_task + e["env"]
+        e["episode_success"] = bool(episode_successes[e["env"]])
+    return events
+
+
 def _run_chunked_eval(
     cfg: DictConfig,
     chunk_size: int,
@@ -404,6 +415,9 @@ def _run_chunked_eval(
         metrics["subgoal_records"] = pop_subgoal_records(
             getattr(policy, "solver", None), metrics["episode_successes"], first_task=start
         )
+        metrics["hold_events"] = pop_hold_events(
+            getattr(policy, "solver", None), metrics["episode_successes"], first_task=start
+        )
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(_serialize_metrics(metrics)))
         os.replace(tmp, path)  # atomic: a preemption never leaves a partial chunk file
@@ -436,6 +450,9 @@ def _run_chunked_eval(
     subgoal_records = [r for c in chunks for r in c.get("subgoal_records", [])]
     if subgoal_records:
         (results_dir / "planning_subgoals.json").write_text(json.dumps(subgoal_records))
+    hold_events = [e for c in chunks for e in c.get("hold_events", [])]
+    if hold_events:
+        (results_dir / "planning_holds.json").write_text(json.dumps(hold_events))
     return metrics_to_save
 
 
@@ -560,5 +577,11 @@ def run_planning_eval(
         (resolved_results_dir / "planning_subgoals.json").write_text(
             json.dumps(subgoal_records)
         )
+    hold_events = pop_hold_events(
+        getattr(policy, "solver", None), np.asarray(metrics["episode_successes"])
+    )
+    if hold_events:
+        import json
+        (resolved_results_dir / "planning_holds.json").write_text(json.dumps(hold_events))
 
     return metrics_to_save

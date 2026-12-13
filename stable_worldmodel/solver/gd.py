@@ -97,19 +97,24 @@ class GradientSolver(torch.nn.Module):
         start_idx: int,
         end_idx: int,
         num_samples: int,
+        env_idx: list[int] | None = None,
     ) -> dict:
-        """Slice env batch and add sample dimension expected by world models."""
-        current_bs = end_idx - start_idx
+        """Slice env batch and add sample dimension expected by world models.
+
+        ``env_idx`` (a list of env indices) replaces the ``start_idx:end_idx`` slice.
+        """
+        sel = slice(start_idx, end_idx) if env_idx is None else env_idx
+        current_bs = end_idx - start_idx if env_idx is None else len(env_idx)
         expanded_infos = {}
 
         for k, v in info_dict.items():
             if torch.is_tensor(v):
-                v_batch = v[start_idx:end_idx].to(self.device)
+                v_batch = v[sel].to(self.device)
                 v_batch = v_batch.unsqueeze(1).expand(
                     current_bs, num_samples, *v_batch.shape[1:]
                 )
             elif isinstance(v, np.ndarray):
-                v_batch = v[start_idx:end_idx]
+                v_batch = v[sel]
                 v_batch = np.repeat(v_batch[:, None, ...], num_samples, axis=1)
             else:
                 v_batch = v
@@ -277,8 +282,13 @@ class GradientSolver(torch.nn.Module):
         planning_horizon: int | None = None,
         steps_taken: int | None = None,
         eval_budget: int | None = None,
+        active_envs: list[int] | None = None,
     ) -> dict:
-        """Solve the planning problem using gradient descent."""
+        """Solve the planning problem using gradient descent.
+
+        ``active_envs``: solve only these envs (None: all). The others are not optimised:
+        their actions are zero, their diagnostics NaN and their ``n_iters`` 0.
+        """
         start_time = time.time()
         cost_last_n = max(1, int(self._config.cost_last_n))
         intermediate_cost_weight = float(self._config.intermediate_cost_weight)
@@ -300,24 +310,40 @@ class GradientSolver(torch.nn.Module):
             self.batch_size if self.batch_size is not None else self.n_envs
         )
         total_envs = self.n_envs
+        if active_envs is None:
+            # Contiguous env slices (the original batching).
+            env_batches = [
+                (slice(start, min(start + batch_size, total_envs)), None)
+                for start in range(0, total_envs, batch_size)
+            ]
+        else:
+            active_envs = [int(env) for env in active_envs]
+            env_batches = [
+                (active_envs[i:i + batch_size], active_envs[i:i + batch_size])
+                for i in range(0, len(active_envs), batch_size)
+            ]
 
-        # Lists to hold results from each batch to be concatenated later
-        batch_top_actions_list = []
+        # Top actions per env (inactive envs keep zeros).
+        top_actions = torch.zeros(
+            (total_envs, *self.init.shape[2:]), dtype=self.init.dtype
+        )
 
         # --- Outer Loop: Iterate over batches ---
-        per_env_iters = []
-        per_env_time = []
+        per_env_iters = [0] * total_envs
+        per_env_time = [0.0] * total_envs
         # Per-env cost statistics, read off costs the solve computes anyway (no extra
         # forward passes); used to study how well the planner expects to reach its goal.
-        diagnostics = {k: [] for k in (
+        diagnostics = {k: [float('nan')] * total_envs for k in (
             'init_cost_min', 'init_cost_mean', 'final_cost_min', 'final_cost_median', 'final_cost_std',
         )}
-        for start_idx in range(0, total_envs, batch_size):
-            end_idx = min(start_idx + batch_size, total_envs)
-            current_bs = end_idx - start_idx
+        for sel, env_idx in env_batches:
+            envs = list(range(total_envs))[sel] if env_idx is None else env_idx
+            start_idx = envs[0]
+            end_idx = envs[-1] + 1
+            current_bs = len(envs)
             batch_t0 = time.time()
 
-            batch_init = self.init[start_idx:end_idx].clone().detach()
+            batch_init = self.init[sel].clone().detach()
             batch_init.requires_grad = True
 
             # We initialize the optimizer class passed in __init__ with the kwargs
@@ -326,7 +352,7 @@ class GradientSolver(torch.nn.Module):
             # Prepare Batch Infos
             # Slice the input info_dict and then expand dimensions
             expanded_infos = self._expand_info_dict_for_samples(
-                info_dict, start_idx, end_idx, num_samples=self.num_samples
+                info_dict, start_idx, end_idx, num_samples=self.num_samples, env_idx=env_idx
             )
 
             # Perform Gradient Descent for this batch
@@ -344,8 +370,12 @@ class GradientSolver(torch.nn.Module):
                     expanded_infos.setdefault(k, current_info[k])
                 if step == 0:
                     init_costs = costs.detach()
-                    diagnostics['init_cost_min'].extend(init_costs.min(dim=1).values.tolist())
-                    diagnostics['init_cost_mean'].extend(init_costs.mean(dim=1).tolist())
+                    for k, v in (
+                        ('init_cost_min', init_costs.min(dim=1).values),
+                        ('init_cost_mean', init_costs.mean(dim=1)),
+                    ):
+                        for env, x in zip(envs, v.tolist()):
+                            diagnostics[k][env] = x
 
                 assert isinstance(costs, torch.Tensor), (
                     f'Got {type(costs)} cost, expect torch.Tensor'
@@ -406,7 +436,7 @@ class GradientSolver(torch.nn.Module):
 
             # Update the global self.init with the optimized batch values
             with torch.no_grad():
-                self.init[start_idx:end_idx] = batch_init
+                self.init[sel] = batch_init
 
             with torch.no_grad():
                 final_info = expanded_infos.copy()
@@ -414,21 +444,26 @@ class GradientSolver(torch.nn.Module):
                 final_info['intermediate_cost_weight'] = intermediate_cost_weight
                 final_costs = self.model.get_cost(final_info, batch_init)
 
-            diagnostics['final_cost_min'].extend(final_costs.min(dim=1).values.tolist())
-            diagnostics['final_cost_median'].extend(final_costs.median(dim=1).values.tolist())
-            diagnostics['final_cost_std'].extend(final_costs.std(dim=1, unbiased=False).tolist())
+            for k, v in (
+                ('final_cost_min', final_costs.min(dim=1).values),
+                ('final_cost_median', final_costs.median(dim=1).values),
+                ('final_cost_std', final_costs.std(dim=1, unbiased=False)),
+            ):
+                for env, x in zip(envs, v.tolist()):
+                    diagnostics[k][env] = x
 
             top_idx = torch.argsort(final_costs, dim=1)[:, 0]
             batch_indices = torch.arange(current_bs, device=batch_init.device)
 
             top_actions_batch = batch_init[batch_indices, top_idx]
-            batch_top_actions_list.append(top_actions_batch.detach().cpu())
+            top_actions[envs] = top_actions_batch.detach().cpu()
 
-            per_env_iters.extend([int(iters_run)] * current_bs)
-            per_env_time.extend([time.time() - batch_t0] * current_bs)
+            batch_time = time.time() - batch_t0
+            for env in envs:
+                per_env_iters[env] = int(iters_run)
+                per_env_time[env] = batch_time
 
-        # Concatenate all batch results
-        outputs['actions'] = torch.cat(batch_top_actions_list, dim=0)
+        outputs['actions'] = top_actions
         outputs['predictions'] = self._rollout_final_actions(
             info_dict, outputs['actions']
         )
