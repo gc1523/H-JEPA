@@ -7,6 +7,8 @@
 # Usage (from the repo root, venv active so HJEPA_HOME is set):
 #   bash h_jepa/scripts/run_hold_experiments.sh                    # everything below
 #   ENVS="ant" VARIANTS="baseline hold_progress" bash h_jepa/scripts/run_hold_experiments.sh
+#   EXTRA="eval.num_eval=2" OUT=~/canary bash h_jepa/scripts/run_hold_experiments.sh   # quick test
+# On Slurm, submit h_jepa/scripts/slurm/hold_experiments.sbatch instead (it calls this script).
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
 set -euo pipefail
@@ -15,6 +17,7 @@ OUT=${OUT:-$HOME/hold_results}
 ENVS=${ENVS:-"ant fourroom"}
 SEEDS=${SEEDS:-"42 43 44"}
 VARIANTS=${VARIANTS:-"baseline hold_time hold_progress hold_min"}
+EXTRA=${EXTRA:-}   # extra hydra overrides for every run
 : "${HJEPA_HOME:?activate the venv (sets HJEPA_HOME) first}"
 
 # Common to every run: seeded env resets (needed for paired comparisons) and the subgoal log.
@@ -31,7 +34,13 @@ variant_overrides() {
   esac
 }
 
-N_GPUS=$(nvidia-smi -L | wc -l)
+# GPUs to spread runs over: the ones Slurm (or the user) made visible, else all.
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+  IFS=, read -r -a GPUS <<< "$CUDA_VISIBLE_DEVICES"
+else
+  mapfile -t GPUS < <(seq 0 $(($(nvidia-smi -L | wc -l) - 1)))
+fi
+N_GPUS=${#GPUS[@]}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$OUT/logs"
 echo "writing to $OUT on $N_GPUS GPUs"
@@ -43,11 +52,11 @@ for env in $ENVS; do
       dir="$OUT/$env/$variant/seed$seed"
       log="$OUT/logs/${env}_${variant}_seed${seed}.log"
       ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l3/seed$seed/${env}_hjepa_l3_object.ckpt"
-      gpu=$((i % N_GPUS)); i=$((i + 1))
+      gpu=${GPUS[$((i % N_GPUS))]}; i=$((i + 1))
       (
         cd "$REPO/h_jepa"
         CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl python eval.py --config-name "${env}_l3" \
-          seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") \
+          seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") $EXTRA \
           > "$log" 2>&1 \
           && echo "done   $env $variant seed$seed" \
           || echo "FAILED $env $variant seed$seed (see $log)"
@@ -57,3 +66,4 @@ for env in $ENVS; do
 done
 wait
 echo "all runs finished; results in $OUT"
+grep -l "Traceback" "$OUT"/logs/*.log 2>/dev/null | sed 's/^/  traceback in /' || true

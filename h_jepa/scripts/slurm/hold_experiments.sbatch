@@ -1,0 +1,25 @@
+#!/bin/bash
+#SBATCH --job-name=hold
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=10
+#SBATCH --mem=60G
+#SBATCH --time=24:00:00
+#SBATCH --output=/vol/bitbucket/%u/hold_slurm/%x_%j.out
+# Subgoal-hold experiments on the Imperial DoC GPU cluster: one GPU per job, all of the job's
+# runs in parallel on it (via run_hold_experiments.sh). The per-user limit is 3 GPUs / 32 cores /
+# 200GB, so the full set is split into 3 jobs, one per seed:
+#   for s in 42 43 44; do SEEDS=$s sbatch --export=ALL h_jepa/scripts/slurm/hold_experiments.sbatch; done
+# Canary (2 tasks per run, FourRoom only, one seed):
+#   SEEDS=42 ENVS=fourroom EXTRA="eval.num_eval=2" OUT=/vol/bitbucket/$USER/hold_canary \
+#     sbatch --export=ALL --time=01:00:00 --job-name=canary h_jepa/scripts/slurm/hold_experiments.sbatch
+# Submit from the repo root. ENVS, VARIANTS, SEEDS, EXTRA, OUT pass through (see run_hold_experiments.sh).
+set -euo pipefail
+BB=/vol/bitbucket/$USER
+export HJEPA_HOME=${HJEPA_HOME:-$BB/hjepa_data}
+export OUT=${OUT:-$BB/hold_results}
+source "$BB/H-JEPA/.venv/bin/activate"
+cd "$BB/H-JEPA"
+echo "host $(hostname)  gpus ${CUDA_VISIBLE_DEVICES:-none}  seeds ${SEEDS:-default}  envs ${ENVS:-default}"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+python -c "import torch; print('torch', torch.__version__, 'cuda ok:', torch.cuda.is_available())"
+bash h_jepa/scripts/run_hold_experiments.sh
