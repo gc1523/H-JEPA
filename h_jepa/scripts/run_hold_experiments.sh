@@ -63,7 +63,7 @@ for env in $ENVS; do
       gpu=${GPUS[$((i % N_GPUS))]}; i=$((i + 1))
       (
         cd "$REPO/h_jepa"
-        CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl python eval.py --config-name "${env}_l3" \
+        CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l3" \
           seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") $EXTRA \
           > "$log" 2>&1 \
           && echo "done   $env $variant seed$seed" \
