@@ -93,6 +93,31 @@ class SubgoalHoldConfig:
 
 
 @dataclass(frozen=True)
+class WarmStartConfig:
+    """Initialise a level's gradient solve from that level's previous plan.
+
+    After each solve, every env's best action sequence is stored with the env step it
+    was planned at. At the next solve of that level, the plan is shifted forward by the
+    planning steps the env has since executed (elapsed env steps // env steps per step
+    of that level) and used as the initial plan: sample 0 starts exactly on it, the
+    other samples on it plus the usual prior noise. The solver pads a plan that is
+    too short with the prior mean and truncates one that is too long. Envs with no
+    stored plan (episode start) or whose plan was shifted away entirely start from
+    the prior mean, as in the baseline. Works at any level, including level 1.
+
+    Warm starting alone changes where GD starts, not when it stops: early stopping
+    still waits for the solver's ``min_its``.
+
+    Attributes:
+        enabled: Master switch; False reproduces the baseline exactly.
+        levels: Levels whose solves are warm-started.
+    """
+
+    enabled: bool = False
+    levels: tuple[int, ...] = (3,)
+
+
+@dataclass(frozen=True)
 class HierarchicalPlanConfig:
     """Configuration container for hierarchical MPC planning.
 
@@ -110,6 +135,7 @@ class HierarchicalPlanConfig:
             each subgoal's fraction of distance closed, 'ratio' adds 1 per reached
             subgoal), switching to horizon 1 only where the timetable does.
             'min': the smaller of the two. 'progress' and 'min' need subgoal_hold.
+        warm_start: Start each solve from the level's previous plan (see WarmStartConfig).
     """
 
     receding_horizon: int
@@ -117,6 +143,7 @@ class HierarchicalPlanConfig:
     log_subgoals: bool = False
     subgoal_hold: SubgoalHoldConfig = SubgoalHoldConfig()
     horizon_schedule: str = 'time'
+    warm_start: WarmStartConfig = WarmStartConfig()
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')

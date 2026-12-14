@@ -177,6 +177,13 @@ class GradientSolver(torch.nn.Module):
 
         return mean, std
 
+    def prior_action_mean(self) -> torch.Tensor:
+        """Mean of the action prior: the cold-start plan used by init_action."""
+        prior_stats = self._get_action_prior_stats()
+        if prior_stats is None:
+            return torch.zeros(self.action_dim, device=self.device)
+        return prior_stats[0]
+
     def _get_action_clip_bounds(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Estimate per-dimension clipping bounds from queued latent actions."""
         if self.action_clip_sigma is not None:

@@ -42,6 +42,18 @@ def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConf
         log_subgoals=bool(hp_cfg.get('log_subgoals', False)),
         subgoal_hold=_build_subgoal_hold_config(hp_cfg.get('subgoal_hold', None)),
         horizon_schedule=str(hp_cfg.get('horizon_schedule', 'time')),
+        warm_start=_build_warm_start_config(hp_cfg.get('warm_start', None)),
+    )
+
+
+def _build_warm_start_config(warm_cfg: DictConfig | None) -> swm.WarmStartConfig:
+    """Build WarmStartConfig; missing keys keep the dataclass defaults."""
+    default = swm.WarmStartConfig()
+    if warm_cfg is None:
+        return default
+    return swm.WarmStartConfig(
+        enabled=bool(warm_cfg.get('enabled', default.enabled)),
+        levels=tuple(int(level) for level in warm_cfg.get('levels', default.levels)),
     )
 
 

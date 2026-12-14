@@ -64,6 +64,9 @@ class HierarchicalSolver:
         self._pending_subgoals: list[tuple[dict, torch.Tensor, torch.Tensor | None]] = []
         self._raw_state: dict[str, np.ndarray] = {}
         self._hold: SubgoalHold | None = None  # config.subgoal_hold.enabled
+        # config.warm_start: per warm-started level, each env's last plan as
+        # (best action sequence on CPU, env step it was planned at), or None.
+        self._warm_plans: dict[int, list[tuple[torch.Tensor, int] | None]] = {}
 
     def configure(self, *, action_space: gym.Space, n_envs: int, config: Any) -> None:
         """Configure all child solvers with shared environment settings."""
@@ -87,6 +90,15 @@ class HierarchicalSolver:
             if mode != 'time':
                 raise ValueError(f"horizon_schedule={mode!r} needs subgoal_hold.enabled (it counts reached subgoals).")
             self._hold = None
+
+        warm_cfg = getattr(config, 'warm_start', None)
+        self._warm_plans = {}
+        if warm_cfg is not None and warm_cfg.enabled:
+            top = len(self.level_models)
+            bad = [level for level in warm_cfg.levels if not 1 <= level <= top]
+            if bad:
+                raise ValueError(f'warm_start.levels {bad} are not model levels (1..{top}).')
+            self._warm_plans = {int(level): [None] * n_envs for level in warm_cfg.levels}
 
         for level in sorted(self.level_solvers):
             self.level_solvers[level].configure(
@@ -156,6 +168,9 @@ class HierarchicalSolver:
             if steps_taken == 0:
                 hold.reset()
             keep = hold.check(obs_embeddings, steps_taken)
+        if steps_taken == 0:
+            for plans in self._warm_plans.values():  # new episode: no previous plans
+                plans[:] = [None] * n
         horizons = {
             level: self._level_horizons(level, horizon_schedules, call_idx)
             for level in range(1, top + 1)
@@ -333,13 +348,28 @@ class HierarchicalSolver:
             )
 
         all_envs = len(envs) == self._n_envs
-        result = self.level_solvers[level].solve(
+        warm = level in self._warm_plans
+        extra = {} if all_envs else {'active_envs': envs.tolist()}
+        if warm:
+            extra['init_action'], shifts = self._warm_init(level, planning_horizon, steps_taken)
+        solver = self.level_solvers[level]
+        result = solver.solve(
             info_dict=level_info,
             planning_horizon=planning_horizon,
             steps_taken=steps_taken,
             eval_budget=eval_budget,
-            **({} if all_envs else {'active_envs': envs.tolist()}),
+            **extra,
         )
+        if warm:
+            plans = self._warm_plans[level]
+            for env in envs.tolist():
+                plans[env] = (result['actions'][env].detach().cpu().clone(), steps_taken)
+            # Per env: planning steps the warm plan was shifted by; -1 = cold start
+            # (no usable plan); None = env not solved in this call.
+            in_group = set(envs.tolist())
+            solver.solve_records[-1]['warm_shift'] = [
+                shifts[env] if env in in_group else None for env in range(self._n_envs)
+            ]
         return {
             'envs': envs,
             'horizon': planning_horizon,
@@ -347,6 +377,33 @@ class HierarchicalSolver:
             'handoff': handoff,     # where this group's goal came from (None: real goal)
             'anchored': anchored,   # per group env: is this level's goal anchored to the real goal
         }
+
+    def _warm_init(
+        self, level: int, planning_horizon: int, steps_taken: int,
+    ) -> tuple[torch.Tensor, list[int]]:
+        """Initial plans for every env at ``level``: the env's previous plan with the steps
+        executed since dropped from its front, else the prior mean (the cold start).
+
+        Returns the (n_envs, planning_horizon, action_dim) initial plans and, per env, the
+        planning steps its previous plan was shifted by (-1: cold start).
+        """
+        n = self._n_envs
+        mean = self.level_solvers[level].prior_action_mean().detach().cpu()
+        init = mean.view(1, 1, -1).repeat(n, planning_horizon, 1)
+        shifts = [-1] * n
+        per_step = self._env_steps_per_step(level)
+        for env, stored in enumerate(self._warm_plans[level]):
+            if stored is None:
+                continue
+            plan, planned_at = stored
+            shift = (steps_taken - planned_at) // per_step
+            rest = plan[shift:]
+            if len(rest) == 0:
+                continue  # plan fully executed: nothing left to start from
+            m = min(len(rest), planning_horizon)
+            init[env, :m] = rest[:m]
+            shifts[env] = int(shift)
+        return init, shifts
 
     def _handoff_from_groups(
         self,

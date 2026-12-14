@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Paired baseline vs subgoal-hold evals: one process per (env, variant, seed), all in parallel,
+# Paired baseline vs runtime-planning variants (subgoal hold, warm start): one process per (env, variant, seed), all in parallel,
 # spread round-robin over the visible GPUs. Every run writes to $OUT/<env>/<variant>/seed<s>/
 # (eval_config.yaml, metrics.yaml, planning_*.json, chunks/) plus a log in $OUT/logs/.
 # A finished task is skipped on rerun, so rerunning the script resumes interrupted runs.
@@ -8,6 +8,7 @@
 #   bash h_jepa/scripts/run_hold_experiments.sh                    # everything below
 #   ENVS="ant" VARIANTS="baseline hold_progress" bash h_jepa/scripts/run_hold_experiments.sh
 #   EXTRA="eval.num_eval=2" OUT=~/canary bash h_jepa/scripts/run_hold_experiments.sh   # quick test
+#   OUT=~/warm_results VARIANTS="baseline min0 warm warm_min0" bash h_jepa/scripts/run_hold_experiments.sh
 # On Slurm, submit h_jepa/scripts/slurm/hold_experiments.sbatch instead (it calls this script).
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
@@ -23,6 +24,8 @@ EXTRA=${EXTRA:-}   # extra hydra overrides for every run
 # Common to every run: seeded env resets (needed for paired comparisons) and the subgoal log.
 COMMON="+eval.seed_envs=true +hierarchical_plan_config.log_subgoals=true"
 HOLD="+hierarchical_plan_config.subgoal_hold.enabled=true"
+WARM="+hierarchical_plan_config.warm_start.enabled=true"   # L3 by default
+MIN0="++solver.solvers.level3.min_its=0"   # L3 early stopping decided by the solver's own rule alone
 
 variant_overrides() {
   case "$1" in
@@ -30,6 +33,9 @@ variant_overrides() {
     hold_time)     echo "$HOLD" ;;                                                   # #3 only
     hold_progress) echo "$HOLD +hierarchical_plan_config.horizon_schedule=progress" ;; # #3 + #4
     hold_min)      echo "$HOLD +hierarchical_plan_config.horizon_schedule=min" ;;    # #3 + #4 (min form)
+    min0)          echo "$MIN0" ;;                                                   # no L3 min_its
+    warm)          echo "$WARM" ;;                                                   # L3 warm start
+    warm_min0)     echo "$WARM $MIN0" ;;                                             # both
     *) echo "unknown variant $1" >&2; exit 1 ;;
   esac
 }
