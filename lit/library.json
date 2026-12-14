@@ -1,0 +1,237 @@
+{
+  "config": {
+    "id": "36a3b0b5-bad0-4a04-b79b-441c7cef77db",
+    "label": "BetterBibTeX JSON",
+    "preferences": {
+      "ascii": "",
+      "asciiBibLaTeX": false,
+      "asciiBibTeX": true,
+      "autoExport": "immediate",
+      "autoExportDelay": 5,
+      "autoExportIdleWait": 10,
+      "autoExportPathReplaceDiacritics": false,
+      "autoExportPathReplaceDirSep": "-",
+      "autoExportPathReplaceSpace": " ",
+      "automaticTags": true,
+      "auxImport": false,
+      "baseAttachmentPath": "",
+      "biblatexExtendedDateFormat": true,
+      "biblatexExtendedNameFormat": true,
+      "biblatexExtractEprint": true,
+      "biblatexUsePrefix": true,
+      "bibtexEditionOrdinal": false,
+      "bibtexParticleNoOp": false,
+      "bibtexURL": "off",
+      "cache": true,
+      "cacheDelete": false,
+      "cacheTouch": "fill",
+      "charmap": "",
+      "chinese": false,
+      "chineseSplitName": true,
+      "citeCommand": "cite",
+      "citekeyCaseInsensitive": true,
+      "citekeyFold": true,
+      "citekeyFormat": "auth.lower + year + shorttitle(1, 0).lower",
+      "citekeyUnsafeChars": "\\\"#%'(),={}~",
+      "csquotes": "",
+      "DOIandURL": "both",
+      "exportBibTeXStrings": "off",
+      "exportBraceProtection": true,
+      "exportCaseProtection": "",
+      "exportSort": "citekey",
+      "exportTitlecase": "",
+      "extraFieldAsNote": false,
+      "extraMergeCitekeys": false,
+      "extraMergeCSL": false,
+      "extraMergeTeX": false,
+      "fillKeyAfter": 1,
+      "git": "config",
+      "import": true,
+      "importBibTeXStrings": true,
+      "importCaseProtection": "as-needed",
+      "importCitationKey": true,
+      "importDetectURLs": true,
+      "importExtra": true,
+      "importJabRefAbbreviations": true,
+      "importJabRefStrings": true,
+      "importNoteToExtra": "",
+      "importPlaceEvent": "inproceedings,conference,presentation,talk",
+      "importSentenceCase": "on+guess",
+      "importSentenceCaseQuoted": true,
+      "importUnknownTexCommand": "ignore",
+      "itemObserverDelay": 5,
+      "jabrefFormat": 0,
+      "japanese": false,
+      "journalAbbreviation": "abbrev",
+      "keyScope": "library",
+      "language": "langid",
+      "mapMath": "",
+      "mapText": "",
+      "packages": "",
+      "parseParticles": true,
+      "patchDates": "dateadded=dateAdded, date-added=dateAdded, datemodified=dateModified, date-modified=dateModified",
+      "postscript": "",
+      "postscriptOverride": "",
+      "preferencesOverride": "",
+      "profileRuntime": "no",
+      "profileStartup": false,
+      "qualityReport": false,
+      "quickCopyEta": "",
+      "quickCopyMode": "latex",
+      "quickCopyOrgMode": "zotero",
+      "quickCopyPandocBrackets": false,
+      "quickCopySelectLink": "zotero",
+      "rawImports": false,
+      "rawLaTag": "#LaTeX",
+      "relativeFilePaths": false,
+      "remigrate": false,
+      "resetKeyOnChange": false,
+      "separatorList": "and",
+      "separatorNames": "and",
+      "skipFields": "",
+      "skipWords": "a,ab,aboard,about,above,across,after,against,al,along,amid,among,an,and,anti,around,as,at,before,behind,below,beneath,beside,besides,between,beyond,but,by,d,da,das,de,del,dell,dello,dei,degli,della,dell,delle,dem,den,der,des,despite,die,do,down,du,during,ein,eine,einem,einen,einer,eines,el,en,et,except,for,from,gli,i,il,in,inside,into,is,l,la,las,le,les,like,lo,los,near,nor,of,off,on,onto,or,over,past,per,plus,round,save,since,so,some,sur,than,the,through,to,toward,towards,un,una,unas,under,underneath,une,unlike,uno,unos,until,up,upon,versus,via,von,while,with,within,without,yet,zu,zum",
+      "strings": "",
+      "stringsOverride": "",
+      "verbatimFields": "url,doi,file,pdf,ids,eprint,verb?,groups,citeulike-linkout-*,bdsk-url-*,keywords",
+      "warnBulkModify": 10,
+      "warnTitleCased": false
+    },
+    "options": {
+      "Items": true,
+      "Normalize": false,
+      "Preferences": true,
+      "YAML": false,
+      "biblatexAPA": false,
+      "biblatexChicago": false,
+      "exportFileData": false,
+      "exportNotes": false,
+      "keepUpdated": false,
+      "worker": true,
+      "exportDir": "/home/spooky_newstet/H-JEPA/lit",
+      "exportPath": "/home/spooky_newstet/H-JEPA/lit/library.json"
+    }
+  },
+  "version": {
+    "zotero": "10.0.10",
+    "bbt": "9.0.81"
+  },
+  "collections": {},
+  "items": [
+    {
+      "key": "NGTYMQXZ",
+      "version": 12,
+      "itemType": "preprint",
+      "title": "Hierarchical Planning with Latent World Models",
+      "abstractNote": "World models are a promising path to zero-shot embodied control through planning. However, existing world model planners struggle on long-horizon, multi-stage tasks: prediction errors compound and naive search is exponential in the planning horizon. Hierarchy mitigates both by decomposing tasks into shorter, tractable subproblems; yet prior hierarchical approaches either amortize control into task-specific policies (hierarchical RL) or assume low-dimensional states and known dynamics (classical hierarchical MPC). We present Hierarchical Planning with Latent World Models (HWM), an architecture and planning paradigm for hierarchical model predictive control directly on visual world models trained solely via next-latent prediction. HWM learns world models at multiple temporal scales within a shared latent space, so predictions from the long horizon model serve as subgoals for the short horizon model via latent matching, without task-specific rewards or hierarchical policies. To keep long-horizon search tractable, HWM learns an action encoder that compresses primitive action chunks into latent macro-actions. On real-world Franka manipulation, HWM solves pick-and-place from a single goal image at 70% success vs. 0% for single-level planning. Across simulated push manipulation and maze navigation, HWM consistently improves performance on long-horizon tasks while requiring up to 3x less planning compute.",
+      "date": "2026-10-12",
+      "DOI": "10.48550/arXiv.2604.03208",
+      "citationKey": "zhang2026hierarchical",
+      "url": "http://arxiv.org/abs/2604.03208",
+      "accessDate": "2026-12-14T01:37:40Z",
+      "libraryCatalog": "arXiv.org",
+      "extra": "arXiv:2604.03208 [cs.LG]",
+      "repository": "arXiv",
+      "archiveID": "arXiv:2604.03208",
+      "creators": [
+        {
+          "firstName": "Wancong",
+          "lastName": "Zhang",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Basile",
+          "lastName": "Terver",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Artem",
+          "lastName": "Zholus",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Soham",
+          "lastName": "Chitnis",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Harsh",
+          "lastName": "Sutaria",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Mido",
+          "lastName": "Assran",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Randall",
+          "lastName": "Balestriero",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Amir",
+          "lastName": "Bar",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Yann",
+          "lastName": "LeCun",
+          "creatorType": "author"
+        },
+        {
+          "firstName": "Nicolas",
+          "lastName": "Ballas",
+          "creatorType": "author"
+        }
+      ],
+      "tags": [
+        {
+          "tag": "Computer Science - Machine Learning",
+          "type": 1
+        },
+        {
+          "tag": "status:to-read"
+        },
+        {
+          "tag": "theme:hierarchy"
+        }
+      ],
+      "relations": {},
+      "dateAdded": "2026-12-14T01:37:40Z",
+      "dateModified": "2026-12-14T01:38:29Z",
+      "uri": "http://zotero.org/users/22919662/items/NGTYMQXZ",
+      "itemID": 1,
+      "attachments": [
+        {
+          "itemType": "attachment",
+          "title": "Preprint PDF",
+          "url": "http://arxiv.org/pdf/2604.03208v3",
+          "tags": [],
+          "relations": {},
+          "dateAdded": "2026-12-14T01:37:46Z",
+          "dateModified": "2026-12-14T01:37:46Z",
+          "uri": "http://zotero.org/users/22919662/items/F3AEL788",
+          "path": "/home/spooky_newstet/Zotero/storage/F3AEL788/Zhang et al. - 2026 - Hierarchical Planning with Latent World Models.pdf",
+          "select": "zotero://select/library/items/F3AEL788"
+        },
+        {
+          "itemType": "attachment",
+          "title": "Snapshot",
+          "url": "http://arxiv.org/abs/2604.03208",
+          "tags": [],
+          "relations": {},
+          "dateAdded": "2026-12-14T01:37:42Z",
+          "dateModified": "2026-12-14T01:37:42Z",
+          "uri": "http://zotero.org/users/22919662/items/SIW7ZZ35",
+          "path": "/home/spooky_newstet/Zotero/storage/SIW7ZZ35/2604.html",
+          "select": "zotero://select/library/items/SIW7ZZ35"
+        }
+      ],
+      "notes": [],
+      "autoJournalAbbreviation": "",
+      "itemKey": "NGTYMQXZ",
+      "libraryID": 1,
+      "select": "zotero://select/library/items/NGTYMQXZ"
+    }
+  ]
+}

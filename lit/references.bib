@@ -1,0 +1,16 @@
+@misc{zhang2026hierarchical,
+  title = {Hierarchical {{Planning}} with {{Latent World Models}}},
+  author = {Zhang, Wancong and Terver, Basile and Zholus, Artem and Chitnis, Soham and Sutaria, Harsh and Assran, Mido and Balestriero, Randall and Bar, Amir and LeCun, Yann and Ballas, Nicolas},
+  year = 2026,
+  month = oct,
+  number = {arXiv:2604.03208},
+  eprint = {2604.03208},
+  primaryclass = {cs.LG},
+  publisher = {arXiv},
+  doi = {10.48550/arXiv.2604.03208},
+  urldate = {2026-12-14},
+  abstract = {World models are a promising path to zero-shot embodied control through planning. However, existing world model planners struggle on long-horizon, multi-stage tasks: prediction errors compound and naive search is exponential in the planning horizon. Hierarchy mitigates both by decomposing tasks into shorter, tractable subproblems; yet prior hierarchical approaches either amortize control into task-specific policies (hierarchical RL) or assume low-dimensional states and known dynamics (classical hierarchical MPC). We present Hierarchical Planning with Latent World Models (HWM), an architecture and planning paradigm for hierarchical model predictive control directly on visual world models trained solely via next-latent prediction. HWM learns world models at multiple temporal scales within a shared latent space, so predictions from the long horizon model serve as subgoals for the short horizon model via latent matching, without task-specific rewards or hierarchical policies. To keep long-horizon search tractable, HWM learns an action encoder that compresses primitive action chunks into latent macro-actions. On real-world Franka manipulation, HWM solves pick-and-place from a single goal image at 70\% success vs. 0\% for single-level planning. Across simulated push manipulation and maze navigation, HWM consistently improves performance on long-horizon tasks while requiring up to 3x less planning compute.},
+  archiveprefix = {arXiv},
+  keywords = {Computer Science - Machine Learning,status:to-read,theme:hierarchy},
+  file = {/home/spooky_newstet/Zotero/storage/F3AEL788/Zhang et al. - 2026 - Hierarchical Planning with Latent World Models.pdf;/home/spooky_newstet/Zotero/storage/SIW7ZZ35/2604.html}
+}

@@ -2,5 +2,28 @@
 
 # Literature log
 
-Not generated yet: `lit/library.json` doesn't exist. Set up the Zotero exports
-described in [CONVENTIONS.md](CONVENTIONS.md), then run `python lit/build_index.py`.
+Papers relevant to the thesis (inter-level feedback / subgoal feasibility in H-JEPA).
+How to add papers and the tag vocabulary: [CONVENTIONS.md](CONVENTIONS.md). Lit-review skeleton: [themes.md](themes.md).
+
+**1 papers**: 1 to-read · 0 skimmed · 0 read · 0 rejected
+
+## Papers
+
+Sorted by relevance (3 = core), then status.
+
+| citekey | title | year | themes | rel. | status | takeaway |
+|---------|-------|------|--------|------|--------|----------|
+| [`zhang2026hierarchical`](notes/zhang2026hierarchical.md) | Hierarchical Planning with Latent World Models | 2026 | hierarchy |  | to-read | This is a test note that I wrote in the zotero app. |
+
+## By theme
+
+- **JEPA and latent world models** (`theme:jepa`): _none yet_
+- **Hierarchical planning and options** (`theme:hierarchy`): [`zhang2026hierarchical`](notes/zhang2026hierarchical.md)
+- **Subgoal reachability and feasibility** (`theme:feasibility`): _none yet_
+- **Replanning and execution monitoring** (`theme:replanning`): _none yet_
+- **Long-horizon benchmarks** (`theme:benchmarks`): _none yet_
+
+## Read and rejected
+
+| citekey | title | why not |
+|---------|-------|---------|

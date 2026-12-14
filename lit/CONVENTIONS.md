@@ -5,7 +5,7 @@ Zotero is the source of truth. `README.md` is generated from it by
 
 | What | Where | How it gets here |
 |------|-------|------------------|
-| PDFs, metadata, highlights | Zotero, `Thesis` collection | Zotero Connector |
+| PDFs, metadata, highlights | Zotero, `HWM-Thesis` collection | Zotero Connector |
 | Notes | `notes/<citekey>.md` | Better Notes markdown sync |
 | Citations | `references.bib` | Better BibTeX auto-export (Better BibTeX format, "Keep updated") |
 | Data for the index | `library.json` | Better BibTeX auto-export (Better BibTeX JSON format, "Keep updated") |
@@ -14,7 +14,7 @@ Zotero is the source of truth. `README.md` is generated from it by
 
 ## Adding a paper
 
-1. Save it to the `Thesis` collection with the Zotero Connector.
+1. Save it to the `HWM-Thesis` collection with the Zotero Connector.
 2. Tag it in Zotero (tags below). At least give it a `status:` tag.
 3. Add a note from the `[Item] Paper note` template. The first time, right-click
    the note → Export → Markdown, tick **Keep in sync**, choose `lit/notes/`.

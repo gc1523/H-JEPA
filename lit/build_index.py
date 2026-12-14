@@ -34,10 +34,14 @@ THEMES = {
 STATUSES = ["to-read", "skimmed", "read", "rejected"]
 
 # Template placeholder text: a section still holding it counts as unwritten.
-PLACEHOLDERS = {
+PLACEHOLDERS = [
     "What they show, in one or two sentences.",
+    "Only what matters to my work.",
     "Support, contrast or motivation? How would I cite it?",
-}
+    "Limitations, assumptions, untested settings.",
+    "Numbers and benchmarks, with page / table refs.",
+    "Papers worth reading next.",
+]
 
 SKIP_TYPES = {"note", "attachment", "annotation"}
 
@@ -81,13 +85,14 @@ def section(md: str, heading: str) -> str:
 
 
 def first_sentence(text: str) -> str:
+    """First sentence of a section, ignoring template placeholder text left in it."""
+    for ph in PLACEHOLDERS:
+        text = text.replace(ph, " ")
     text = re.sub(r"\s+", " ", text).strip()
-    if not text or text in PLACEHOLDERS:
+    if not text:
         return ""
     m = re.match(r"(.+?[.!?])(\s|$)", text)
     s = m.group(1) if m else text
-    if s in PLACEHOLDERS:
-        return ""
     return s if len(s) <= 160 else s[:157].rstrip() + "…"
 
 
