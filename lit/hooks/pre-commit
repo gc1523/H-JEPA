@@ -1,0 +1,6 @@
+#!/bin/sh
+# Rebuild lit/README.md when the Zotero export or notes are part of the commit.
+# Install: ln -s ../../lit/hooks/pre-commit .git/hooks/pre-commit
+git diff --cached --name-only | grep -qE '^lit/(library\.json|notes/|build_index\.py)' || exit 0
+python3 lit/build_index.py || exit 1
+git add lit/README.md
