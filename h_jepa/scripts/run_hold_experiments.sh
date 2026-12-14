@@ -69,6 +69,7 @@ for env in $ENVS; do
           && echo "done   $env $variant seed$seed" \
           || echo "FAILED $env $variant seed$seed (see $log)"
       ) &
+      sleep "${STAGGER:-20}"  # start runs apart: simultaneous CUDA start-ups can fail ("device busy")
     done
   done
 done
