@@ -43,7 +43,15 @@ fi
 N_GPUS=${#GPUS[@]}
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$OUT/logs"
-echo "writing to $OUT on $N_GPUS GPUs"
+
+# CPU threads per run: an even share of the CPUs available (the Slurm allocation, else all
+# cores), at least 1. Without this every process starts one OpenMP thread per core of the
+# node, which exceeds Slurm's limits ("libgomp: Thread creation failed").
+N_RUNS=$(( $(wc -w <<< "$ENVS") * $(wc -w <<< "$VARIANTS") * $(wc -w <<< "$SEEDS") ))
+N_CPUS=${SLURM_CPUS_PER_TASK:-$(nproc)}
+THREADS=${THREADS:-$(( N_CPUS / N_RUNS > 0 ? N_CPUS / N_RUNS : 1 ))}
+export OMP_NUM_THREADS=$THREADS MKL_NUM_THREADS=$THREADS OPENBLAS_NUM_THREADS=$THREADS NUMEXPR_NUM_THREADS=$THREADS
+echo "writing to $OUT: $N_RUNS runs on $N_GPUS GPU(s), $THREADS CPU thread(s) each"
 
 i=0
 for env in $ENVS; do
