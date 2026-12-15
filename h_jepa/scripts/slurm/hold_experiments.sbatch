@@ -19,6 +19,11 @@ export HJEPA_HOME=${HJEPA_HOME:-$BB/hjepa_data}
 export OUT=${OUT:-$BB/hold_results}
 source "$BB/H-JEPA/.venv/bin/activate"
 cd "$BB/H-JEPA"
+# Processes+threads per user on a node are capped (ulimit -u; 100 on the A30 nodes). Each eval
+# process uses ~11 threads, so about 8 runs fit per node, counting all of your jobs on it. Raise
+# the soft cap to the hard cap where allowed, and print both.
+ulimit -u "$(ulimit -Hu)" 2>/dev/null || true
+echo "max user processes/threads: soft $(ulimit -u), hard $(ulimit -Hu)"
 echo "host $(hostname)  gpus ${CUDA_VISIBLE_DEVICES:-none}  seeds ${SEEDS:-default}  envs ${ENVS:-default}"
 nvidia-smi --query-gpu=name,uuid,memory.total,driver_version,compute_mode --format=csv
 python -c "import torch; print('torch', torch.__version__, 'cuda ok:', torch.cuda.is_available())"
