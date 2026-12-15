@@ -20,6 +20,6 @@ export OUT=${OUT:-$BB/hold_results}
 source "$BB/H-JEPA/.venv/bin/activate"
 cd "$BB/H-JEPA"
 echo "host $(hostname)  gpus ${CUDA_VISIBLE_DEVICES:-none}  seeds ${SEEDS:-default}  envs ${ENVS:-default}"
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+nvidia-smi --query-gpu=name,uuid,memory.total,driver_version,compute_mode --format=csv
 python -c "import torch; print('torch', torch.__version__, 'cuda ok:', torch.cuda.is_available())"
 bash h_jepa/scripts/run_hold_experiments.sh

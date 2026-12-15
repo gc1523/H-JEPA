@@ -69,11 +69,21 @@ for env in $ENVS; do
       gpu=${GPUS[$((i % N_GPUS))]}; i=$((i + 1))
       (
         cd "$REPO/h_jepa"
-        CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l3" \
-          seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") $EXTRA \
-          > "$log" 2>&1 \
-          && echo "done   $env $variant seed$seed" \
-          || echo "FAILED $env $variant seed$seed (see $log)"
+        # Up to 3 attempts: CUDA start-up sometimes fails with "device(s) is/are busy or
+        # unavailable" when many processes start on one GPU. Only that error is retried;
+        # finished tasks are kept, so a retry resumes where the run stopped.
+        for attempt in 1 2 3; do
+          if CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l3" \
+              seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") $EXTRA \
+              > "$log" 2>&1; then
+            echo "done   $env $variant seed$seed"; break
+          elif [ "$attempt" -lt 3 ] && grep -q "busy or unavailable" "$log"; then
+            cp "$log" "$log.attempt$attempt"
+            echo "retry  $env $variant seed$seed (CUDA busy, attempt $attempt)"; sleep 60
+          else
+            echo "FAILED $env $variant seed$seed (see $log)"; break
+          fi
+        done
       ) &
       sleep "${STAGGER:-20}"  # start runs apart: simultaneous CUDA start-ups can fail ("device busy")
     done
