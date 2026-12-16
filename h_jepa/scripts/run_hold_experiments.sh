@@ -13,6 +13,7 @@
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
 set -euo pipefail
+set -f  # no globbing: hydra list overrides contain [ ]
 
 OUT=${OUT:-$HOME/hold_results}
 ENVS=${ENVS:-"ant fourroom"}
@@ -26,6 +27,8 @@ COMMON="+eval.seed_envs=true +hierarchical_plan_config.log_subgoals=true"
 HOLD="+hierarchical_plan_config.subgoal_hold.enabled=true"
 WARM="+hierarchical_plan_config.warm_start.enabled=true"   # L3 by default
 MIN0="++solver.solvers.level3.min_its=0"   # L3 early stopping decided by the solver's own rule alone
+MIN0_L2="++solver.solvers.level2.min_its=0"
+MIN0_L1="++solver.solvers.level1.min_its=0"
 
 variant_overrides() {
   case "$1" in
@@ -36,6 +39,8 @@ variant_overrides() {
     min0)          echo "$MIN0" ;;                                                   # no L3 min_its
     warm)          echo "$WARM" ;;                                                   # L3 warm start
     warm_min0)     echo "$WARM $MIN0" ;;                                             # both
+    w23)           echo "$WARM +hierarchical_plan_config.warm_start.levels=[2,3] $MIN0 $MIN0_L2" ;;        # + L2
+    w123)          echo "$WARM +hierarchical_plan_config.warm_start.levels=[1,2,3] $MIN0 $MIN0_L2 $MIN0_L1" ;; # + L1
     *) echo "unknown variant $1" >&2; exit 1 ;;
   esac
 }
@@ -91,4 +96,5 @@ for env in $ENVS; do
 done
 wait
 echo "all runs finished; results in $OUT"
+set +f  # globbing back on for the log check
 grep -l "Traceback" "$OUT"/logs/*.log 2>/dev/null | sed 's/^/  traceback in /' || true
