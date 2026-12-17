@@ -1,8 +1,9 @@
 #!/usr/bin/env python
 """Does the step limit set the agent's pace? Summarise the step-limit runs of run_hold_experiments.sh.
 
-Every variant plans the same tasks at the same speed; only eval.eval_budget differs (210 in the
-baseline). Pooled over model seeds and tasks:
+Every variant plans the same tasks at the same speed. limit<n> changes eval.eval_budget (210 in the
+baseline). deadline<n> keeps it, but tells the planner n steps (planner_deadline), restarting its
+countdown if they run out; its "limit" below is n. Pooled over model seeds and tasks:
   success    success rate and the paired difference from the baseline (95% bootstrap interval over
              tasks, a task's seeds resampled together);
   arrival    median steps to success, over each variant's own successes;
@@ -27,7 +28,8 @@ def load_variant(variant_dir: Path) -> tuple[int, dict]:
     tasks, limits = {}, set()
     for run_dir in sorted(variant_dir.glob("seed*")):
         run = load_run(str(run_dir))
-        limits.add(run["config"]["eval"]["eval_budget"])
+        deadline = run["config"]["hierarchical_plan_config"].get("planner_deadline")
+        limits.add(deadline or run["config"]["eval"]["eval_budget"])
         for task, outcome in run["tasks"].items():
             tasks[(run["config"]["seed"], task)] = outcome
     if len(limits) != 1:
@@ -78,16 +80,17 @@ def main():
 
     base_limit, base = load_variant(args.root / "baseline")
     out = {"baseline": summarise(base_limit, base, base_limit, base)}
-    for d in sorted(args.root.glob("limit*")):
+    told = lambda d: (d.name.rstrip("0123456789"), int(d.name.lstrip("abcdefghijklmnopqrstuvwxyz")))
+    for d in sorted([*args.root.glob("limit*"), *args.root.glob("deadline*")], key=told):
         out[d.name] = summarise(base_limit, base, *load_variant(d))
 
-    print("variant   limit tasks success  diff [95% CI]           arrival  ratio [95% CI]       if limit sets pace  pace  compute/ep")
+    print("variant      limit tasks success  diff [95% CI]           arrival  ratio [95% CI]       if limit sets pace  pace  compute/ep")
     for name, r in out.items():
         lo, hi = (100 * x for x in r["difference_95ci"])
         ratio = "-" if r["ratio"] is None else f"{r['ratio']:.2f} [{r['ratio_95ci'][0]:.2f}, {r['ratio_95ci'][1]:.2f}]"
         pace = "-" if r["pace"] is None else f"{r['pace']:.2f}"
         arrival = "-" if r["arrival"] is None else f"{r['arrival']:.0f}"
-        print(f"{name:9s} {r['limit']:5d} {r['tasks']:5d}  {100 * r['success']:5.1f}%  {100 * r['difference']:+5.1f} [{lo:+5.1f}, {hi:+5.1f}]  "
+        print(f"{name:12s} {r['limit']:5d} {r['tasks']:5d}  {100 * r['success']:5.1f}%  {100 * r['difference']:+5.1f} [{lo:+5.1f}, {hi:+5.1f}]  "
               f"{arrival:>7s}  {ratio:20s} {r['ratio_if_limit_sets_pace']:10.2f}  {pace:>10s}  {r['compute']:8.2f}x")
     if args.json:
         args.json.write_text(json.dumps(out, indent=2))

@@ -91,6 +91,13 @@ class HierarchicalSolver:
                 raise ValueError(f"horizon_schedule={mode!r} needs subgoal_hold.enabled (it counts reached subgoals).")
             self._hold = None
 
+        deadline = getattr(config, 'planner_deadline', None)
+        if deadline is not None:
+            if deadline <= 0:
+                raise ValueError(f'planner_deadline must be positive, got {deadline}.')
+            if self._hold is not None:
+                raise ValueError('planner_deadline cannot be combined with subgoal_hold.')
+
         warm_cfg = getattr(config, 'warm_start', None)
         self._warm_plans = {}
         if warm_cfg is not None and warm_cfg.enabled:
@@ -734,11 +741,28 @@ class HierarchicalSolver:
         *,
         eval_budget: int,
     ) -> dict[int, list[int]]:
-        """Build recursive per-level horizon schedules for one evaluation."""
+        """Build per-level horizon schedules for one evaluation: one countdown over the eval
+        budget, or with ``planner_deadline`` one per deadline-long stretch of it."""
         calls = num_planning_calls(
             eval_budget=int(eval_budget),
             replanning_interval=self._replanning_interval(),
         )
+        deadline = getattr(self._config, 'planner_deadline', None)
+        if deadline is None:
+            return self._countdown_schedules(calls)
+        per_countdown = num_planning_calls(
+            eval_budget=int(deadline),
+            replanning_interval=self._replanning_interval(),
+        )
+        schedules: dict[int, list[int]] = {level: [] for level in range(1, len(self.level_models) + 1)}
+        for start in range(0, calls, per_countdown):
+            countdown = self._countdown_schedules(min(per_countdown, calls - start))
+            for level, schedule in countdown.items():
+                schedules[level] += schedule
+        return schedules
+
+    def _countdown_schedules(self, calls: int) -> dict[int, list[int]]:
+        """Build recursive per-level horizon schedules for one countdown of ``calls`` calls."""
         schedules: dict[int, list[int]] = {}
         highest_level = len(self.level_models)
 

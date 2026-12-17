@@ -136,6 +136,10 @@ class HierarchicalPlanConfig:
             subgoal), switching to horizon 1 only where the timetable does.
             'min': the smaller of the two. 'progress' and 'min' need subgoal_hold.
         warm_start: Start each solve from the level's previous plan (see WarmStartConfig).
+        planner_deadline: Env steps the horizon countdown is spread over, when shorter than
+            the eval budget. If the goal is not reached by then, the countdown restarts over
+            the next ``planner_deadline`` steps, or the steps left if fewer. None (baseline):
+            one countdown over the whole eval budget.
     """
 
     receding_horizon: int
@@ -144,6 +148,7 @@ class HierarchicalPlanConfig:
     subgoal_hold: SubgoalHoldConfig = SubgoalHoldConfig()
     horizon_schedule: str = 'time'
     warm_start: WarmStartConfig = WarmStartConfig()
+    planner_deadline: int | None = None
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')
