@@ -12,13 +12,19 @@
 # Canary (2 tasks per run, FourRoom only, one seed):
 #   SEEDS=42 ENVS=fourroom EXTRA="eval.num_eval=2" OUT=/vol/bitbucket/$USER/hold_canary \
 #     sbatch --export=ALL --time=01:00:00 --job-name=canary h_jepa/scripts/slurm/hold_experiments.sbatch
+# To run another checkout (e.g. a git worktree) while jobs use the main one, set REPO_DIR to it. The
+# venv still comes from $BB/H-JEPA, but all code is imported from REPO_DIR.
 # Submit from the repo root. ENVS, VARIANTS, SEEDS, EXTRA, OUT pass through (see run_hold_experiments.sh).
 set -euo pipefail
 BB=/vol/bitbucket/$USER
 export HJEPA_HOME=${HJEPA_HOME:-$BB/hjepa_data}
 export OUT=${OUT:-$BB/hold_results}
 source "$BB/H-JEPA/.venv/bin/activate"
-cd "$BB/H-JEPA"
+REPO_DIR=${REPO_DIR:-$BB/H-JEPA}
+cd "$REPO_DIR"
+export PYTHONPATH="$REPO_DIR${PYTHONPATH:+:$PYTHONPATH}"  # ahead of the venv's editable install
+echo "code $REPO_DIR  commit $(git rev-parse --short HEAD)  branch $(git branch --show-current)"
+python -c "import stable_worldmodel; print('stable_worldmodel from', stable_worldmodel.__file__)"
 # Processes+threads per user on a node are capped (ulimit -u; 100 on the A30 nodes). Each eval
 # process uses ~11 threads, so about 8 runs fit per node, counting all of your jobs on it. Raise
 # the soft cap to the hard cap where allowed, and print both.

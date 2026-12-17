@@ -11,6 +11,8 @@
 #   OUT=~/warm_results VARIANTS="baseline min0 warm warm_min0" bash h_jepa/scripts/run_hold_experiments.sh
 #   OUT=~/speed_results ENVS=fourroom VARIANTS="baseline agent050 agent150 agent200 all050 all150 all200" \
 #     bash h_jepa/scripts/run_hold_experiments.sh   # speed shift; summarise with analyse_speed_sweep.py
+#   OUT=~/limit_results ENVS=fourroom VARIANTS="baseline limit150 limit300 limit420" \
+#     bash h_jepa/scripts/run_hold_experiments.sh   # step limit alone (210 in the baseline); analyse_step_limit.py
 # On Slurm, submit h_jepa/scripts/slurm/hold_experiments.sbatch instead (it calls this script).
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
@@ -62,6 +64,9 @@ variant_overrides() {
     all050)        echo "$AGENT050 $WORLD050" ;;
     all150)        echo "$AGENT150 $WORLD150" ;;
     all200)        echo "$AGENT200 $WORLD200" ;;
+    limit150)      echo "eval.eval_budget=150" ;;                                    # step limit alone (FourRoom only)
+    limit300)      echo "eval.eval_budget=300" ;;
+    limit420)      echo "eval.eval_budget=420" ;;
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
@@ -70,7 +75,7 @@ variant_overrides() {
 # by the shell, and the run would silently use the baseline settings.
 for variant in $VARIANTS; do
   variant_overrides "$variant" > /dev/null || exit 1
-  case "$variant" in agent[0-9]*|all[0-9]*)
+  case "$variant" in agent[0-9]*|all[0-9]*|limit[0-9]*)
     if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
   esac
 done
