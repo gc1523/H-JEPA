@@ -9,6 +9,8 @@
 #   ENVS="ant" VARIANTS="baseline hold_progress" bash h_jepa/scripts/run_hold_experiments.sh
 #   EXTRA="eval.num_eval=2" OUT=~/canary bash h_jepa/scripts/run_hold_experiments.sh   # quick test
 #   OUT=~/warm_results VARIANTS="baseline min0 warm warm_min0" bash h_jepa/scripts/run_hold_experiments.sh
+#   OUT=~/speed_results ENVS=fourroom VARIANTS="baseline agent050 agent150 agent200 all050 all150 all200" \
+#     bash h_jepa/scripts/run_hold_experiments.sh   # speed shift; summarise with analyse_speed_sweep.py
 # On Slurm, submit h_jepa/scripts/slurm/hold_experiments.sbatch instead (it calls this script).
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
@@ -30,6 +32,19 @@ MIN0="++solver.solvers.level3.min_its=0"   # L3 early stopping decided by the so
 MIN0_L2="++solver.solvers.level2.min_its=0"
 MIN0_L1="++solver.solvers.level1.min_its=0"
 
+# FourRoom speed shift: the released model with the agent at a multiple of its training speed
+# (2.5 px/step). The step limit is divided by the same factor (210 at 1x), so a run allows the
+# same travel distance at every speed.
+#   agent<pct>: only the agent changes speed; the distractors keep theirs.
+#   all<pct>:   the distractors' speed and mean time between teleports (35 steps at 1x) scale
+#               too, i.e. the same world played faster or slower.
+AGENT050="world.agent_speed=1.25 eval.eval_budget=420"
+AGENT150="world.agent_speed=3.75 eval.eval_budget=140"
+AGENT200="world.agent_speed=5.0 eval.eval_budget=105"
+WORLD050="world.distractor_speed=1.25 world.distractor_explore.teleport_tau=70"
+WORLD150="world.distractor_speed=3.75 world.distractor_explore.teleport_tau=23.3333333"
+WORLD200="world.distractor_speed=5.0 world.distractor_explore.teleport_tau=17.5"
+
 variant_overrides() {
   case "$1" in
     baseline)      echo "" ;;                                                        # unchanged planner
@@ -41,9 +56,24 @@ variant_overrides() {
     warm_min0)     echo "$WARM $MIN0" ;;                                             # both
     w23)           echo "$WARM +hierarchical_plan_config.warm_start.levels=[2,3] $MIN0 $MIN0_L2" ;;        # + L2
     w123)          echo "$WARM +hierarchical_plan_config.warm_start.levels=[1,2,3] $MIN0 $MIN0_L2 $MIN0_L1" ;; # + L1
-    *) echo "unknown variant $1" >&2; exit 1 ;;
+    agent050)      echo "$AGENT050" ;;                                               # speed shift (FourRoom only)
+    agent150)      echo "$AGENT150" ;;
+    agent200)      echo "$AGENT200" ;;
+    all050)        echo "$AGENT050 $WORLD050" ;;
+    all150)        echo "$AGENT150 $WORLD150" ;;
+    all200)        echo "$AGENT200 $WORLD200" ;;
+    *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
+
+# Check every variant before starting anything: an error inside a run's command line is ignored
+# by the shell, and the run would silently use the baseline settings.
+for variant in $VARIANTS; do
+  variant_overrides "$variant" > /dev/null || exit 1
+  case "$variant" in agent[0-9]*|all[0-9]*)
+    if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
+  esac
+done
 
 # GPUs to spread runs over: the ones Slurm (or the user) made visible, else all.
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
