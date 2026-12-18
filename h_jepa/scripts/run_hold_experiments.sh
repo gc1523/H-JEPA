@@ -67,7 +67,7 @@ variant_overrides() {
     limit150)      echo "eval.eval_budget=150" ;;                                    # step limit alone (FourRoom only)
     limit300)      echo "eval.eval_budget=300" ;;
     limit420)      echo "eval.eval_budget=420" ;;
-    deadline[0-9]*) echo "+hierarchical_plan_config.planner_deadline=${1#deadline}" ;; # planner told <n> steps; the episode keeps its own limit
+    deadline[0-9]*) echo "+hierarchical_plan_config.planner_deadline=${1#deadline}" ;; # planner told <n> steps; the episode keeps its own limit (any env)
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
@@ -76,7 +76,7 @@ variant_overrides() {
 # by the shell, and the run would silently use the baseline settings.
 for variant in $VARIANTS; do
   variant_overrides "$variant" > /dev/null || exit 1
-  case "$variant" in agent[0-9]*|all[0-9]*|limit[0-9]*|deadline[0-9]*)
+  case "$variant" in agent[0-9]*|all[0-9]*|limit[0-9]*)
     if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
   esac
 done
