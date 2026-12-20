@@ -19,6 +19,7 @@ from stable_worldmodel.solver.solver import (
 from subgoal_hold import SubgoalHold
 
 HORIZON_SCHEDULES = ('time', 'progress', 'min')
+RULER_SEQUENCES = 64  # averaged to read time-scores (segment_horizon)
 
 
 def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
@@ -99,6 +100,23 @@ class HierarchicalSolver:
             if bad:
                 raise ValueError(f'warm_start.levels {bad} are not model levels (1..{top}).')
             self._warm_plans = {int(level): [None] * n_envs for level in warm_cfg.levels}
+
+        self._segment_horizon = bool(getattr(config, 'segment_horizon', False))
+        time_cost = bool(getattr(config, 'time_cost', False))
+        if self._segment_horizon or time_cost:
+            top = len(self.level_models)
+            if getattr(self.level_models[-1], 'segment_model', None) is None:
+                raise ValueError('segment_horizon and time_cost need a top level with a time head (top_level_model).')
+            if top < 3 or self._hold is not None or self._warm_plans:
+                raise ValueError('segment_horizon and time_cost need 3+ levels, without subgoal_hold or warm_start.')
+            # Random (normalised) actions lasting one step of the level below: the ruler that
+            # relative time-scores are read against. The same sequences at every call.
+            device = next(self.level_models[-1].parameters()).device
+            self._ruler = torch.randn(
+                RULER_SEQUENCES, self._env_steps_per_step(top - 1), self._action_dim,
+                generator=torch.Generator().manual_seed(0),
+            ).to(device)
+        self.level_solvers[len(self.level_models)].model.time_cost = time_cost
 
         for level in sorted(self.level_solvers):
             self.level_solvers[level].configure(
@@ -196,6 +214,12 @@ class HierarchicalSolver:
                     idle |= held_keep
             skip = (level_h == 1) if level > 1 else np.zeros(n, dtype=bool)
             has_sub = handoff['has'] if handoff is not None else np.zeros(n, dtype=bool)
+            if self._segment_horizon and level == top - 1 and has_sub.any():
+                # Plan for the predicted duration of the top level's first segment, even if
+                # that is a single step of this level.
+                handoff['segment_steps'] = self._segment_steps(handoff, obs_embeddings)
+                level_h = np.where(has_sub, handoff['segment_steps'].round().astype(int), level_h)
+                skip = skip & ~has_sub
 
             # A one-step upper plan produces no useful subgoal for the lower level, so skip
             # that solve and pass through an actual goal. 'upper' keeps the goal of the
@@ -326,6 +350,9 @@ class HierarchicalSolver:
             level_info['goal_embed_0'] = handoff['goal']
             level_info['goal_action'] = handoff['action']
             level_info['goal_embed_0_in_upper_space'] = True
+            if 'segment_steps' in handoff:  # any horizon: compare every step, cost_last_n picks the end
+                level_info['goal_embed_0_level'] = level + 1
+                level_info['dense_upper_goal_projection'] = True
             anchored = handoff['anchored'][envs]
 
         # num_subgoals, upper JEPA stride, and planning_horizon are coupled:
@@ -377,6 +404,18 @@ class HierarchicalSolver:
             'handoff': handoff,     # where this group's goal came from (None: real goal)
             'anchored': anchored,   # per group env: is this level's goal anchored to the real goal
         }
+
+    def _segment_steps(self, handoff: dict, obs_embeddings: dict[str, torch.Tensor]) -> np.ndarray:
+        """Per env, the predicted duration of the top level's first segment in steps of the level
+        below, kept within one step and the longest segment the model was trained on."""
+        top = len(self.level_models)
+        segments = self.level_models[-1].segment_model
+        per_step = self._env_steps_per_step(top - 1)
+        if segments.fixed_len is not None:  # trained on one length: nothing to predict
+            return np.full(self._n_envs, segments.fixed_len / per_step)
+        states = obs_embeddings[f'embed_{top}'][:, -1].float()
+        steps = segments.durations(states, handoff['action'][:, 0].to(states), self._ruler)
+        return steps.clamp(1, segments.max_len / per_step).cpu().numpy()
 
     def _warm_init(
         self, level: int, planning_horizon: int, steps_taken: int,
@@ -636,6 +675,8 @@ class HierarchicalSolver:
         start_dist = ((start - subgoal) ** 2).sum(dim=-1).tolist()
         for first_pred_idx in sorted(set(handoff['first_pred_idx'][envs].tolist())):
             due_steps = int(first_pred_idx) * self._env_steps_per_step(upper)
+            if 'segment_steps' in handoff:
+                due_steps = int(lower_horizon) * self._env_steps_per_step(level)
             checkpoint_steps = min(due_steps, self._replanning_interval())
             predicted = self._lower_prediction_up(level, lower_predictions, checkpoint_steps, start.device)
             predicted_dist = (
@@ -660,6 +701,8 @@ class HierarchicalSolver:
                     'predicted_checkpoint_dist': predicted_dist[env],
                     **{f'lower_{k}': v[env] for k, v in lower_diagnostics.items()},
                     **{f'upper_{k}': v[env] for k, v in handoff['diagnostics'].items()},
+                    **({'segment_steps': float(handoff['segment_steps'][env]) * self._env_steps_per_step(level)}
+                       if 'segment_steps' in handoff else {}),  # predicted env steps, before rounding
                     'realised': {},  # env steps since the subgoal was set -> distance to it
                     'tracking_error': float('nan'),  # checkpoint: actual vs lower plan's prediction
                     'state': {0: self._raw_state_of(env)},  # env steps since set -> true env state
@@ -885,6 +928,7 @@ class LevelCostModel(nn.Module):
         self.model = model
         self.upper_models = upper_models
         self.level = self.model.level
+        self.time_cost = False  # config.time_cost, top level only
 
     def rollout(self, info_dict: dict, action_candidates: torch.Tensor) -> dict:
         return self.model.rollout(info_dict, action_candidates)
@@ -915,6 +959,13 @@ class LevelCostModel(nn.Module):
             action_cost = self._action_cost(action_for_cost, cost_info)
             if action_cost is not None:
                 cost = cost + action_weight * action_cost
+        if self.time_cost:
+            # A product needs no weight, and the unknown unit of the time-scores cancels when
+            # plans are compared.
+            log_time = self.model.segment_model.log_time(
+                pred_emb[..., :-1, :], self.model.action_embed(action_candidates.flatten(0, 1)).view(
+                    *action_candidates.shape[:-1], -1))
+            cost = cost * log_time.exp().sum(dim=-1)
         return cost
 
     def _project_to_goal_space(

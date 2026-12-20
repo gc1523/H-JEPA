@@ -50,6 +50,49 @@ class SegmentSampler:
         return self.latents[starts], self.latents[ends], segment_actions(self.actions, starts, self.max_len), lengths
 
 
+def drop_shared_episodes(train: dict, val: dict) -> dict:
+    """The training cache without the episodes that are also in the validation cache (same actions
+    throughout). The released FourRoom validation file repeats episodes of the training file."""
+    def keys(cache):
+        actions = cache["actions"].numpy()
+        return [actions[o:o + n].tobytes() for o, n in zip(cache["ep_offset"].tolist(), cache["ep_len"].tolist())]
+
+    held_out = set(keys(val))
+    keep = torch.tensor([key not in held_out for key in keys(train)])
+    print(f"dropped {int((~keep).sum())} of {len(keep)} training episodes that are also validation episodes", flush=True)
+    return {**train, "ep_len": train["ep_len"][keep], "ep_offset": train["ep_offset"][keep]}
+
+
+class LengthBalance:
+    """Weights that give every segment length the same share of the prediction loss.
+
+    Errors grow with length, so in a plain mean the longest segments dominate the gradient. This
+    keeps a running mean of the error at each length and weights a sample by (mean over lengths) /
+    (its length's mean): every length then contributes the same on average, and the loss keeps the
+    size of the plain mean. It amounts to minimising each length's error relative to its own size.
+    """
+
+    def __init__(self, unit: int, max_len: int, device: str, decay: float = 0.99):
+        self.unit, self.decay = unit, decay
+        self.mean = torch.zeros(max_len // unit, device=device)
+        self.seen = torch.zeros(max_len // unit, dtype=torch.bool, device=device)
+
+    @torch.no_grad()
+    def weights(self, error: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        """error, lengths (B, T) -> per-sample weights (B, T), after updating the running means."""
+        bins = (lengths // self.unit - 1).flatten()
+        counts = torch.bincount(bins, minlength=len(self.mean)).float()
+        sums = torch.zeros_like(self.mean).scatter_add_(0, bins, error.flatten())
+        present = counts > 0
+        batch_mean = sums / counts.clamp(min=1)
+        first = present & ~self.seen
+        self.mean[first] = batch_mean[first]
+        later = present & self.seen & ~first
+        self.mean[later] = self.decay * self.mean[later] + (1 - self.decay) * batch_mean[later]
+        self.seen |= present
+        return (self.mean[self.seen].mean() / self.mean[bins]).view_as(error)
+
+
 @torch.no_grad()
 def validate(model, sampler: SegmentSampler, batches: int = 40) -> dict:
     model.eval()
@@ -79,6 +122,10 @@ def main():
     parser.add_argument("--batch", type=int, default=128)
     parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--time-weight", type=float, default=1.0)
+    parser.add_argument("--macro-dim", type=int, default=4, help="numbers summarising a segment's actions")
+    parser.add_argument("--depth", type=int, default=4, help="transformer layers in the predictor")
+    parser.add_argument("--length-balance", action="store_true",
+                        help="weight the prediction loss so every segment length counts equally")
     parser.add_argument("--time-shapes-code", action="store_true",
                         help="let the time loss also train the macro-action encoder")
     args = parser.parse_args()
@@ -94,13 +141,14 @@ def main():
     generator = torch.Generator("cuda").manual_seed(args.seed)
     fixed_len = args.fixed_len if args.mode == "fixed" else None
     train_cache = torch.load(args.train, weights_only=True)
-    train = SegmentSampler(train_cache, args.unit, args.max_len, fixed_len)
     val_cache = torch.load(args.val, weights_only=True)
+    train = SegmentSampler(drop_shared_episodes(train_cache, val_cache), args.unit, args.max_len, fixed_len)
     # Both kinds of model are validated on their own lengths and on the released fixed length.
     val_sets = {"own": SegmentSampler(val_cache, args.unit, args.max_len, fixed_len),
                 "fixed": SegmentSampler(val_cache, args.unit, args.max_len, args.fixed_len)}
 
-    model = SegmentPredictor(train.latents.size(1), train.actions.size(1), args.max_len,
+    model = SegmentPredictor(train.latents.size(1), train.actions.size(1), args.max_len, macro_dim=args.macro_dim,
+                             depth=args.depth,
                              time_shapes_code=args.time_shapes_code).cuda()
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-3)
     warmup = max(1, args.steps // 100)
@@ -109,15 +157,18 @@ def main():
         else 0.5 * (1 + math.cos(math.pi * (step - warmup) / max(1, args.steps - warmup)))))
 
     settings = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    balance = LengthBalance(args.unit, args.max_len, "cuda") if args.length_balance and not fixed_len else None
     log, t0 = [], time.time()
     for step in range(1, args.steps + 1):
         z, target, actions, lengths = train.sample(args.batch, generator)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             pred, score = model(z, actions, lengths)
-        loss_pred = (pred.float() - target).square().mean()
+        error = (pred.float() - target).square().mean(-1)  # (B, T)
+        loss_pred = error.mean()                            # logged unweighted
+        fit = loss_pred if balance is None else (error * balance.weights(error.detach(), lengths)).mean()
         loss_time = time_ratio_loss(score.float(), lengths)
         # With one fixed length there are no ratios to learn.
-        loss = loss_pred + (0.0 if fixed_len else args.time_weight) * loss_time
+        loss = fit + (0.0 if fixed_len else args.time_weight) * loss_time
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -126,6 +177,8 @@ def main():
         if step % max(1, args.steps // 20) == 0 or step == 200:
             row = {"step": step, "train_mse": loss_pred.item(), "train_time": loss_time.item(),
                    "steps_per_s": step / (time.time() - t0)}
+            if balance is not None:   # running mean error per length, in steps
+                row.update({f"train_mse_{(k + 1) * args.unit}": v for k, v in enumerate(balance.mean.tolist())})
             for name, sampler in val_sets.items():
                 row.update({f"{name}_{k}": v for k, v in validate(model, sampler).items()})
             if not all(v == v for v in row.values()):

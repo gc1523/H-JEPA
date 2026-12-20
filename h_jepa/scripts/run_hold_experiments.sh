@@ -62,6 +62,11 @@ variant_overrides() {
     all050)        echo "$AGENT050 $WORLD050" ;;
     all150)        echo "$AGENT150 $WORLD150" ;;
     all200)        echo "$AGENT200 $WORLD200" ;;
+    seg_*)         echo "$(variant_overrides "top_${1#seg_}") +hierarchical_plan_config.segment_horizon=true" ;; # + level 2 plans for the predicted segment duration
+    segtime_*)     echo "$(variant_overrides "seg_${1#segtime_}") +hierarchical_plan_config.time_cost=true" ;;     # + level 3 also minimises time
+    long_*)        echo "$(variant_overrides "top_${1#long_}") hierarchical_plan_config.level3.horizon=12" ;; # top_<run> looking twice as far ahead: 12 x 20 steps, the reach of 6 segments of 40
+    longeq_*)      echo "$(variant_overrides "long_${1#longeq_}") solver.solvers.level3.num_samples=100" ;;    # same, with half the samples, so level 3 costs about the same per iteration as top_<run>
+    top_*)         echo "+top_level_model=${FLEX_MODELS:?set FLEX_MODELS to the folder with seed*/<run>_s<TRAIN_SEED>}/seed${seed:-}/${1#top_}_s${TRAIN_SEED:-1}" ;; # retrained top level, e.g. top_fixedm8 (FourRoom only)
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
@@ -70,7 +75,7 @@ variant_overrides() {
 # by the shell, and the run would silently use the baseline settings.
 for variant in $VARIANTS; do
   variant_overrides "$variant" > /dev/null || exit 1
-  case "$variant" in agent[0-9]*|all[0-9]*)
+  case "$variant" in agent[0-9]*|all[0-9]*|top_*|long_*|longeq_*|seg_*|segtime_*)
     if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
   esac
 done

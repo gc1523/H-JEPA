@@ -20,6 +20,7 @@ from data import (
     load_normalizer_artifact,
 )
 from eval_config_utils import _build_policy_plan_config, _is_hierarchical_solver
+from flex_model import install_top_level
 from hierarchical_solver import build_hierarchical_solver
 from utils import resolve_model_checkpoint_path
 
@@ -217,6 +218,9 @@ def _build_policy(
     model = load_model(cfg, model)
     if _is_hierarchical_solver(cfg):
         _drop_levels_above_model(cfg, model.num_levels)
+        if cfg.get("top_level_model"):  # a retrained top level (flex_model.py); null/absent: the checkpoint's own
+            segments = install_top_level(model, cfg.top_level_model)
+            cfg.hierarchical_plan_config[f"level{model.num_levels}"].action_dim = segments.config["macro_dim"]
     policy_config = _build_policy_plan_config(cfg)
     solver = build_solver(cfg, model)
 

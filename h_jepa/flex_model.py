@@ -37,15 +37,37 @@ class SegmentPredictor(nn.Module):
         )
         self.time_head = nn.Sequential(nn.Linear(2 * embed_dim, embed_dim), nn.SiLU(), nn.Linear(embed_dim, 1))
 
+    def macro_actions(self, actions: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        """The (B, T, macro_dim) codes of segments of raw actions."""
+        padding = torch.arange(actions.size(2), device=actions.device) >= lengths[..., None]
+        return self.action_encoder(actions.masked_fill(padding[..., None], 0.0), padding)
+
     def forward(self, states: torch.Tensor, actions: torch.Tensor, lengths: torch.Tensor):
         """states (B, T, D): segment starts. actions (B, T, max_len, A): each segment's actions,
         padded. lengths (B, T): actions per segment. Returns the predicted segment ends (B, T, D)
         and log time-scores (B, T)."""
-        padding = torch.arange(actions.size(2), device=actions.device) >= lengths[..., None]
-        actions = actions.masked_fill(padding[..., None], 0.0)
-        macro = self.action_embed(self.action_encoder(actions, padding))
+        macro = self.action_embed(self.macro_actions(actions, lengths))
         time_input = macro if self.time_shapes_code else macro.detach()
-        return self.predictor(states, macro), self.time_head(torch.cat([states, time_input], dim=-1)).squeeze(-1)
+        return self.predictor(states, macro), self.log_time(states, time_input)
+
+    def log_time(self, states: torch.Tensor, macro: torch.Tensor) -> torch.Tensor:
+        """(..., D) start states and embedded macro-actions -> (...) log time-scores. Only
+        differences between scores mean anything."""
+        return self.time_head(torch.cat([states, macro], dim=-1)).squeeze(-1)
+
+    @torch.no_grad()
+    def durations(self, states: torch.Tensor, codes: torch.Tensor, ruler: torch.Tensor) -> torch.Tensor:
+        """(N,) how many times longer than ``ruler`` the segments with these (N, macro_dim) codes
+        take from the (N, D) states. ruler: (R, L, A) raw action sequences of one common length,
+        scored from the same states and averaged."""
+        n, r, length = len(states), len(ruler), ruler.size(1)
+        actions = ruler.new_zeros(r, 1, self.max_len, ruler.size(2))
+        actions[:, 0, :length] = ruler
+        lengths = torch.full((r, 1), length, device=ruler.device)
+        rulers = self.action_embed(self.macro_actions(actions, lengths))[:, 0]           # (R, D)
+        unit = self.log_time(states[:, None].expand(n, r, -1), rulers[None].expand(n, r, -1)).mean(1)
+        # one step, as the embedder expects a time axis
+        return (self.log_time(states, self.action_embed(codes[:, None])[:, 0]) - unit).exp()
 
 
 def time_ratio_loss(log_score: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
@@ -72,3 +94,32 @@ def load_model(path, device="cuda") -> tuple[SegmentPredictor, dict]:
     model = SegmentPredictor(**saved["config"])
     model.load_state_dict(saved["state_dict"])
     return model.to(device).eval(), saved["info"]
+
+
+class _NoActionPooling(nn.Module):
+    def forward(self, *args, **kwargs):
+        raise NotImplementedError("a segment predictor encodes raw actions, not the level below's macro-actions: "
+                                  "plan with action_cost_weight 0 at the level below")
+
+
+def install_top_level(hierarchy, model_dir) -> SegmentPredictor:
+    """Replace the top level's predictor and macro-actions with a trained SegmentPredictor.
+
+    The encoders stay. ``model_dir`` holds model.pt and prior.pt (scripts/add_action_prior.py): the
+    macro-actions the planner starts from and is clipped to, as the released models store in their queue.
+    """
+    from pathlib import Path
+    segments, info = load_model(Path(model_dir) / "model.pt", device="cpu")
+    prior = torch.load(Path(model_dir) / "prior.pt", map_location="cpu", weights_only=True)
+    if prior.shape[1] != segments.config["macro_dim"]:
+        raise ValueError(f"{model_dir}: prior has {prior.shape[1]} dims, model {segments.config['macro_dim']}")
+    top = hierarchy.get_level(hierarchy.num_levels)
+    device = next(top.parameters()).device
+    segments = segments.to(device)
+    # Every segment's length if the model was trained on one length only, else None.
+    segments.fixed_len = info["fixed_len"] if info["mode"] == "fixed" else None
+    top.predictor, top.action_embed, top.action_encoder = segments.predictor, segments.action_embed, _NoActionPooling()
+    top.segment_model = segments   # for its time head and raw-action encoder
+    top.action_queue_size = len(prior)
+    top._buffers["latent_action_queue"] = prior.to(device)
+    return segments

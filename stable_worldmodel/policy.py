@@ -136,6 +136,11 @@ class HierarchicalPlanConfig:
             subgoal), switching to horizon 1 only where the timetable does.
             'min': the smaller of the two. 'progress' and 'min' need subgoal_hold.
         warm_start: Start each solve from the level's previous plan (see WarmStartConfig).
+        segment_horizon: The level below the top plans for as long as the top level's first
+            segment is predicted to take (or always takes, if the top level was trained on one
+            length), instead of one fixed top-level step. Needs a flex_model.SegmentPredictor.
+        time_cost: The top level minimises (distance to its goal) x (predicted duration of the
+            whole plan) instead of the distance alone. Same requirement.
     """
 
     receding_horizon: int
@@ -144,6 +149,8 @@ class HierarchicalPlanConfig:
     subgoal_hold: SubgoalHoldConfig = SubgoalHoldConfig()
     horizon_schedule: str = 'time'
     warm_start: WarmStartConfig = WarmStartConfig()
+    segment_horizon: bool = False
+    time_cost: bool = False
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')

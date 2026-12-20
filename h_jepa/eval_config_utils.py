@@ -43,6 +43,8 @@ def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConf
         subgoal_hold=_build_subgoal_hold_config(hp_cfg.get('subgoal_hold', None)),
         horizon_schedule=str(hp_cfg.get('horizon_schedule', 'time')),
         warm_start=_build_warm_start_config(hp_cfg.get('warm_start', None)),
+        segment_horizon=bool(hp_cfg.get('segment_horizon', False)),
+        time_cost=bool(hp_cfg.get('time_cost', False)),
     )
 
 
