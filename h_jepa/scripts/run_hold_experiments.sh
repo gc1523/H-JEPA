@@ -68,6 +68,8 @@ variant_overrides() {
     limit300)      echo "eval.eval_budget=300" ;;
     limit420)      echo "eval.eval_budget=420" ;;
     deadline[0-9]*) echo "+hierarchical_plan_config.planner_deadline=${1#deadline}" ;; # planner told <n> steps; the episode keeps its own limit (any env)
+    ahead10)       echo "hierarchical_plan_config.level3.horizon=10" ;;              # level 3 looks twice as far ahead: 10 x 20 steps (AntMaze only)
+    ahead10eq)     echo "hierarchical_plan_config.level3.horizon=10 solver.solvers.level3.num_samples=200" ;; # same with half the samples: about the baseline's compute per iteration
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
@@ -78,6 +80,8 @@ for variant in $VARIANTS; do
   variant_overrides "$variant" > /dev/null || exit 1
   case "$variant" in agent[0-9]*|all[0-9]*|limit[0-9]*)
     if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
+  ahead10|ahead10eq)
+    if [ "$ENVS" != "ant" ]; then echo "$variant needs ENVS=ant" >&2; exit 1; fi ;;
   esac
 done
 
