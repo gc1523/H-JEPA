@@ -70,6 +70,7 @@ variant_overrides() {
     deadline[0-9]*) echo "+hierarchical_plan_config.planner_deadline=${1#deadline}" ;; # planner told <n> steps; the episode keeps its own limit (any env)
     ahead10)       echo "hierarchical_plan_config.level3.horizon=10" ;;              # level 3 looks twice as far ahead: 10 x 20 steps (AntMaze only)
     ahead10eq)     echo "hierarchical_plan_config.level3.horizon=10 solver.solvers.level3.num_samples=200" ;; # same with half the samples: about the baseline's compute per iteration
+    levels4)       echo "" ;;                                                        # released 4-level model and its own planner config (<env>_l4); top level steps 40 env steps
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
@@ -110,7 +111,8 @@ for env in $ENVS; do
     for seed in $SEEDS; do
       dir="$OUT/$env/$variant/seed$seed"
       log="$OUT/logs/${env}_${variant}_seed${seed}.log"
-      ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l3/seed$seed/${env}_hjepa_l3_object.ckpt"
+      levels=3; [ "$variant" = levels4 ] && levels=4
+      ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l$levels/seed$seed/${env}_hjepa_l${levels}_object.ckpt"
       gpu=${GPUS[$((i % N_GPUS))]}; i=$((i + 1))
       (
         cd "$REPO/h_jepa"
@@ -118,7 +120,7 @@ for env in $ENVS; do
         # unavailable" when many processes start on one GPU. Only that error is retried;
         # finished tasks are kept, so a retry resumes where the run stopped.
         for attempt in 1 2 3; do
-          if CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l3" \
+          if CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l$levels" \
               seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") $EXTRA \
               > "$log" 2>&1; then
             echo "done   $env $variant seed$seed"; break
