@@ -13,6 +13,9 @@
 #     bash h_jepa/scripts/run_hold_experiments.sh   # speed shift; summarise with analyse_speed_sweep.py
 #   OUT=~/limit_results ENVS=fourroom VARIANTS="baseline limit150 limit300 limit420 deadline90 deadline120 deadline150" \
 #     bash h_jepa/scripts/run_hold_experiments.sh   # step limit / deadline told to the planner (210 in the baseline); analyse_step_limit.py
+#   FLEX_MODELS=~/flex_heldout TRAIN_SEED=1 ENVS=fourroom VARIANTS="top_fixedm8 seg_flexm8bal" \
+#     bash h_jepa/scripts/run_hold_experiments.sh   # retrained top levels: FLEX_MODELS/seed<s>/<run>_s<TRAIN_SEED>/
+#     (model.pt, prior.pt), one folder per env (e.g. a separate one for AntMaze), so these variants take one env at a time
 # On Slurm, submit h_jepa/scripts/slurm/hold_experiments.sbatch instead (it calls this script).
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
@@ -25,6 +28,7 @@ SEEDS=${SEEDS:-"42 43 44"}
 VARIANTS=${VARIANTS:-"baseline hold_time hold_progress hold_min"}
 EXTRA=${EXTRA:-}   # extra hydra overrides for every run
 : "${HJEPA_HOME:?activate the venv (sets HJEPA_HOME) first}"
+REPO=$(cd "$(dirname "$0")/../.." && pwd)
 
 # Common to every run: seeded env resets (needed for paired comparisons) and the subgoal log.
 COMMON="+eval.seed_envs=true +hierarchical_plan_config.log_subgoals=true"
@@ -47,7 +51,27 @@ WORLD050="world.distractor_speed=1.25 world.distractor_explore.teleport_tau=70"
 WORLD150="world.distractor_speed=3.75 world.distractor_explore.teleport_tau=23.3333333"
 WORLD200="world.distractor_speed=5.0 world.distractor_explore.teleport_tau=17.5"
 
+# A value from an env's 3-level eval config: config_value <env> <dotted key>.
+config_value() {
+  python -c 'import sys
+from omegaconf import OmegaConf
+value = OmegaConf.select(OmegaConf.load(sys.argv[1]), sys.argv[2])
+sys.exit(f"{sys.argv[2]} not found in {sys.argv[1]}") if value is None else print(value)' \
+    "$REPO/h_jepa/config/eval/${1}_l3.yaml" "$2"
+}
+
+# The variant inside any wrappers that work on every variant (cap_, dl_, dlend_).
+base_variant() {
+  local v=$1
+  while :; do
+    case "$v" in cap_*) v=${v#cap_} ;; dl_*) v=${v#dl_} ;; dlend_*) v=${v#dlend_} ;; *) echo "$v"; return ;; esac
+  done
+}
+
+# Hydra overrides of one variant. Uses $env (long_, longeq_), $seed and $TRAIN_SEED (top_).
+# A composite variant fails if its inner variant does (the check below relies on that).
 variant_overrides() {
+  local inner value
   case "$1" in
     baseline)      echo "" ;;                                                        # unchanged planner
     hold_time)     echo "$HOLD" ;;                                                   # #3 only
@@ -64,14 +88,28 @@ variant_overrides() {
     all050)        echo "$AGENT050 $WORLD050" ;;
     all150)        echo "$AGENT150 $WORLD150" ;;
     all200)        echo "$AGENT200 $WORLD200" ;;
-    seg_*)         echo "$(variant_overrides "top_${1#seg_}") +hierarchical_plan_config.segment_horizon=true" ;; # + level 2 plans for the predicted segment duration
-    segtime_*)     echo "$(variant_overrides "seg_${1#segtime_}") +hierarchical_plan_config.time_cost=true" ;;     # + level 3 also minimises time
-    cap_*)         echo "$(variant_overrides "${1#cap_}") +hierarchical_plan_config.cap_horizon=true" ;; # any fixed-length variant, never planning past the step limit
-    dl_*)          echo "$(variant_overrides "${1#dl_}") +hierarchical_plan_config.deadline_cost=start" ;; # top level scores the last segment starting before the step limit
-    dlend_*)       echo "$(variant_overrides "${1#dlend_}") +hierarchical_plan_config.deadline_cost=end" ;; # ... the last segment ending within it
-    long_*)        echo "$(variant_overrides "top_${1#long_}") hierarchical_plan_config.level3.horizon=12" ;; # top_<run> looking twice as far ahead: 12 x 20 steps, the reach of 6 segments of 40
-    longeq_*)      echo "$(variant_overrides "long_${1#longeq_}") solver.solvers.level3.num_samples=100" ;;    # same, with half the samples, so level 3 costs about the same per iteration as top_<run>
-    top_*)         echo "+top_level_model=${FLEX_MODELS:?set FLEX_MODELS to the folder with seed*/<run>_s<TRAIN_SEED>}/seed${seed:-}/${1#top_}_s${TRAIN_SEED:-1}" ;; # retrained top level, e.g. top_fixedm8 (FourRoom only)
+    seg_*)         inner=$(variant_overrides "top_${1#seg_}") || return 1
+                   echo "$inner +hierarchical_plan_config.segment_horizon=true" ;; # + level 2 plans for the predicted segment duration
+    segtime_*)     inner=$(variant_overrides "seg_${1#segtime_}") || return 1
+                   echo "$inner +hierarchical_plan_config.time_cost=true" ;;     # + level 3 also minimises time
+    cap_*)         inner=$(variant_overrides "${1#cap_}") || return 1
+                   echo "$inner +hierarchical_plan_config.cap_horizon=true" ;; # any fixed-length variant, never planning past the step limit
+    dl_*)          inner=$(variant_overrides "${1#dl_}") || return 1
+                   echo "$inner +hierarchical_plan_config.deadline_cost=start" ;; # top level scores the last segment starting before the step limit
+    dlend_*)       inner=$(variant_overrides "${1#dlend_}") || return 1
+                   echo "$inner +hierarchical_plan_config.deadline_cost=end" ;; # ... the last segment ending within it
+    long_*)        # top_<run> looking twice as far ahead as the env's level-3 config: FourRoom 12 x 20 steps
+                   # (the reach of 6 segments of 40), AntMaze 10 x 20 (as ahead10)
+                   inner=$(variant_overrides "top_${1#long_}") || return 1
+                   [ -n "${env:-}" ] || { echo "$1 needs \$env" >&2; return 1; }
+                   value=$(config_value "$env" hierarchical_plan_config.level3.horizon) || return 1
+                   echo "$inner hierarchical_plan_config.level3.horizon=$((2 * value))" ;;
+    longeq_*)      # same, with half the env's level-3 samples, so level 3 costs about the same per iteration as top_<run>
+                   inner=$(variant_overrides "long_${1#longeq_}") || return 1
+                   value=$(config_value "$env" solver.solvers.level3.num_samples) || return 1
+                   echo "$inner solver.solvers.level3.num_samples=$((value / 2))" ;;
+    top_*)         [ -n "${FLEX_MODELS:-}" ] || { echo "$1: set FLEX_MODELS to the folder with seed*/<run>_s<TRAIN_SEED>" >&2; return 1; }
+                   echo "+top_level_model=$FLEX_MODELS/seed${seed:-}/${1#top_}_s${TRAIN_SEED:-1}" ;; # retrained top level, e.g. top_fixedm8 (FourRoom, AntMaze)
     limit150)      echo "eval.eval_budget=150" ;;                                    # step limit alone (FourRoom only)
     limit300)      echo "eval.eval_budget=300" ;;
     limit420)      echo "eval.eval_budget=420" ;;
@@ -85,13 +123,30 @@ variant_overrides() {
 
 # Check every variant before starting anything: an error inside a run's command line is ignored
 # by the shell, and the run would silently use the baseline settings.
-for variant in $VARIANTS; do
-  variant_overrides "$variant" > /dev/null || exit 1
-  case "$variant" in agent[0-9]*|all[0-9]*|limit[0-9]*|top_*|long_*|longeq_*|seg_*|segtime_*|cap_*|dl_*|dlend_*)
-    if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
-  ahead10|ahead10eq)
-    if [ "$ENVS" != "ant" ]; then echo "$variant needs ENVS=ant" >&2; exit 1; fi ;;
-  esac
+n_envs=$(wc -w <<< "$ENVS")
+for env in $ENVS; do
+  for variant in $VARIANTS; do
+    for seed in $SEEDS; do
+      overrides=$(variant_overrides "$variant") || exit 1
+      for o in $overrides; do  # a retrained top level must exist for every seed
+        case "$o" in +top_level_model=*)
+          for f in model.pt prior.pt; do
+            [ -f "${o#+top_level_model=}/$f" ] || { echo "$variant: no ${o#+top_level_model=}/$f" >&2; exit 1; }
+          done ;;
+        esac
+      done
+    done
+    case "$(base_variant "$variant")" in
+      agent[0-9]*|all[0-9]*|limit[0-9]*)
+        if [ "$env" != fourroom ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
+      ahead10|ahead10eq)
+        if [ "$env" != ant ]; then echo "$variant needs ENVS=ant" >&2; exit 1; fi ;;
+      top_*|long_*|longeq_*|seg_*|segtime_*)  # FLEX_MODELS holds one env's models
+        if [ "$n_envs" != 1 ] || { [ "$env" != fourroom ] && [ "$env" != ant ]; }; then
+          echo "$variant needs ENVS=fourroom or ENVS=ant (one env: FLEX_MODELS holds one env's models)" >&2; exit 1
+        fi ;;
+    esac
+  done
 done
 
 # GPUs to spread runs over: the ones Slurm (or the user) made visible, else all.
@@ -101,7 +156,6 @@ else
   mapfile -t GPUS < <(seq 0 $(($(nvidia-smi -L | wc -l) - 1)))
 fi
 N_GPUS=${#GPUS[@]}
-REPO=$(cd "$(dirname "$0")/../.." && pwd)
 mkdir -p "$OUT/logs"
 
 # CPU threads per run: an even share of the CPUs available (the Slurm allocation, else all
@@ -119,7 +173,7 @@ for env in $ENVS; do
     for seed in $SEEDS; do
       dir="$OUT/$env/$variant/seed$seed"
       log="$OUT/logs/${env}_${variant}_seed${seed}.log"
-      levels=3; [ "$variant" = levels4 ] && levels=4
+      levels=3; [ "$(base_variant "$variant")" = levels4 ] && levels=4
       ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l$levels/seed$seed/${env}_hjepa_l${levels}_object.ckpt"
       gpu=${GPUS[$((i % N_GPUS))]}; i=$((i + 1))
       (

@@ -1,8 +1,13 @@
 """Top-level predictor over frozen latents, for segments of any length.
 
-Same architecture and sizes as the released FourRoom level-3 predictor, with two differences:
-the macro-action encoder reads the raw actions of a segment (so it works for any length), and a
-small head scores how long the segment takes. Scores are only trained against each other.
+Same architecture as the released level-3 predictors, with two differences: the macro-action
+encoder reads the raw actions of a segment (so it works for any length), and a small head scores
+how long the segment takes. Scores are only trained against each other.
+
+The default sizes (depth 4, 8 heads, feed-forward 1024, width = latent size) are those of the
+released FourRoom level 3, whose latents have 192 numbers. The released AntMaze level 3 has depth
+5, 12 heads, feed-forward 1536 and width 224 on 384-number latents (config/train/ant_hjepa_l3.yaml);
+pass those sizes to match it.
 """
 
 import torch
@@ -20,11 +25,11 @@ HISTORY = 3
 class SegmentPredictor(nn.Module):
     def __init__(self, embed_dim: int, action_dim: int, max_len: int, macro_dim: int = 4,
                  depth: int = 4, heads: int = 8, mlp_dim: int = 1024, dropout: float = 0.1,
-                 time_shapes_code: bool = False):
+                 time_shapes_code: bool = False, width: int | None = None):
         super().__init__()
         self.config = dict(embed_dim=embed_dim, action_dim=action_dim, max_len=max_len, macro_dim=macro_dim,
                            depth=depth, heads=heads, mlp_dim=mlp_dim, dropout=dropout,
-                           time_shapes_code=time_shapes_code)
+                           time_shapes_code=time_shapes_code, width=width)
         self.max_len = int(max_len)
         # Whether the time loss may change the macro-action code, or only read it.
         self.time_shapes_code = time_shapes_code
@@ -32,7 +37,7 @@ class SegmentPredictor(nn.Module):
         self.action_embed = Embedder(input_dim=macro_dim, emb_dim=embed_dim, patch_embed=False)
         self.predictor = ProjectedPredictor(
             ARPredictor(num_frames=HISTORY, depth=depth, heads=heads, mlp_dim=mlp_dim, dim_head=64,
-                        input_dim=embed_dim, hidden_dim=embed_dim, output_dim=embed_dim, dropout=dropout),
+                        input_dim=embed_dim, hidden_dim=width or embed_dim, output_dim=embed_dim, dropout=dropout),
             MLP(input_dim=embed_dim, output_dim=embed_dim, hidden_dim=2048, norm_fn=nn.BatchNorm1d),
         )
         self.time_head = nn.Sequential(nn.Linear(2 * embed_dim, embed_dim), nn.SiLU(), nn.Linear(embed_dim, 1))

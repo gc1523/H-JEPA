@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flex_model import load_model  # noqa: E402
 from train_flex import SegmentSampler  # noqa: E402
 
-SIZE = 4000   # as in the released FourRoom models
+SIZE = 4000   # queue size of the released FourRoom and AntMaze models (action_encoder.queue_size)
 
 
 @torch.no_grad()
