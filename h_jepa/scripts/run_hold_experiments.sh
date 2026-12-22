@@ -11,6 +11,8 @@
 #   OUT=~/warm_results VARIANTS="baseline min0 warm warm_min0" bash h_jepa/scripts/run_hold_experiments.sh
 #   OUT=~/speed_results ENVS=fourroom VARIANTS="baseline agent050 agent150 agent200 all050 all150 all200" \
 #     bash h_jepa/scripts/run_hold_experiments.sh   # speed shift; summarise with analyse_speed_sweep.py
+#   OUT=~/limit_results ENVS=fourroom VARIANTS="baseline limit150 limit300 limit420 deadline90 deadline120 deadline150" \
+#     bash h_jepa/scripts/run_hold_experiments.sh   # step limit / deadline told to the planner (210 in the baseline); analyse_step_limit.py
 # On Slurm, submit h_jepa/scripts/slurm/hold_experiments.sbatch instead (it calls this script).
 # Compare afterwards, e.g.:
 #   python h_jepa/scripts/compare_runs.py --a $OUT/ant/baseline/seed* --b $OUT/ant/hold_progress/seed* --names base hold
@@ -70,6 +72,13 @@ variant_overrides() {
     long_*)        echo "$(variant_overrides "top_${1#long_}") hierarchical_plan_config.level3.horizon=12" ;; # top_<run> looking twice as far ahead: 12 x 20 steps, the reach of 6 segments of 40
     longeq_*)      echo "$(variant_overrides "long_${1#longeq_}") solver.solvers.level3.num_samples=100" ;;    # same, with half the samples, so level 3 costs about the same per iteration as top_<run>
     top_*)         echo "+top_level_model=${FLEX_MODELS:?set FLEX_MODELS to the folder with seed*/<run>_s<TRAIN_SEED>}/seed${seed:-}/${1#top_}_s${TRAIN_SEED:-1}" ;; # retrained top level, e.g. top_fixedm8 (FourRoom only)
+    limit150)      echo "eval.eval_budget=150" ;;                                    # step limit alone (FourRoom only)
+    limit300)      echo "eval.eval_budget=300" ;;
+    limit420)      echo "eval.eval_budget=420" ;;
+    deadline[0-9]*) echo "+hierarchical_plan_config.planner_deadline=${1#deadline}" ;; # planner told <n> steps; the episode keeps its own limit (any env)
+    ahead10)       echo "hierarchical_plan_config.level3.horizon=10" ;;              # level 3 looks twice as far ahead: 10 x 20 steps (AntMaze only)
+    ahead10eq)     echo "hierarchical_plan_config.level3.horizon=10 solver.solvers.level3.num_samples=200" ;; # same with half the samples: about the baseline's compute per iteration
+    levels4)       echo "" ;;                                                        # released 4-level model and its own planner config (<env>_l4); top level steps 40 env steps
     *) echo "unknown variant $1" >&2; return 1 ;;
   esac
 }
@@ -78,8 +87,10 @@ variant_overrides() {
 # by the shell, and the run would silently use the baseline settings.
 for variant in $VARIANTS; do
   variant_overrides "$variant" > /dev/null || exit 1
-  case "$variant" in agent[0-9]*|all[0-9]*|top_*|long_*|longeq_*|seg_*|segtime_*|cap_*|dl_*|dlend_*)
+  case "$variant" in agent[0-9]*|all[0-9]*|limit[0-9]*|top_*|long_*|longeq_*|seg_*|segtime_*|cap_*|dl_*|dlend_*)
     if [ "$ENVS" != "fourroom" ]; then echo "$variant needs ENVS=fourroom" >&2; exit 1; fi ;;
+  ahead10|ahead10eq)
+    if [ "$ENVS" != "ant" ]; then echo "$variant needs ENVS=ant" >&2; exit 1; fi ;;
   esac
 done
 
@@ -108,7 +119,8 @@ for env in $ENVS; do
     for seed in $SEEDS; do
       dir="$OUT/$env/$variant/seed$seed"
       log="$OUT/logs/${env}_${variant}_seed${seed}.log"
-      ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l3/seed$seed/${env}_hjepa_l3_object.ckpt"
+      levels=3; [ "$variant" = levels4 ] && levels=4
+      ckpt="$HJEPA_HOME/ckpts/$env/${env}_hjepa_l$levels/seed$seed/${env}_hjepa_l${levels}_object.ckpt"
       gpu=${GPUS[$((i % N_GPUS))]}; i=$((i + 1))
       (
         cd "$REPO/h_jepa"
@@ -116,7 +128,7 @@ for env in $ENVS; do
         # unavailable" when many processes start on one GPU. Only that error is retried;
         # finished tasks are kept, so a retry resumes where the run stopped.
         for attempt in 1 2 3; do
-          if CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l3" \
+          if CUDA_VISIBLE_DEVICES=$gpu MUJOCO_GL=egl PYTHONUNBUFFERED=1 python eval.py --config-name "${env}_l$levels" \
               seed="$seed" policy="$ckpt" output.dir="$dir" $COMMON $(variant_overrides "$variant") $EXTRA \
               > "$log" 2>&1; then
             echo "done   $env $variant seed$seed"; break

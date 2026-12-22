@@ -47,6 +47,7 @@ def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConf
         time_cost=bool(hp_cfg.get('time_cost', False)),
         cap_horizon=bool(hp_cfg.get('cap_horizon', False)),
         deadline_cost=str(hp_cfg.get('deadline_cost', 'off')),
+        planner_deadline=_optional_int(hp_cfg.get('planner_deadline', None)),
     )
 
 

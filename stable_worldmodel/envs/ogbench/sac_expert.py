@@ -293,6 +293,25 @@ class SACAgent(flax.struct.PyTreeNode):
         return cls(rng, network=network, config=flax.core.FrozenDict(**config))
 
 
+class _CheckpointUnpickler(pickle.Unpickler):
+    """Load arrays pickled by older JAX releases.
+
+    OGBench's checkpoint stores array metadata (``named_shape``) that newer JAX versions reject.
+    Only the values matter here, so rebuild each array from them.
+    """
+
+    def find_class(self, module, name):
+        if module == 'jax._src.array' and name == '_reconstruct_array':
+            return self._array_from_values
+        return super().find_class(module, name)
+
+    @staticmethod
+    def _array_from_values(fun, args, arr_state, aval_state):
+        values = fun(*args)
+        values.__setstate__(arr_state)
+        return jnp.asarray(values)
+
+
 def restore_agent(agent, restore_path, restore_epoch):
     candidates = glob.glob(restore_path)
     if len(candidates) != 1:
@@ -302,7 +321,7 @@ def restore_agent(agent, restore_path, restore_epoch):
 
     params_path = f'{candidates[0]}/params_{restore_epoch}.pkl'
     with open(params_path, 'rb') as f:
-        load_dict = pickle.load(f)
+        load_dict = _CheckpointUnpickler(f).load()
 
     agent = flax.serialization.from_state_dict(agent, load_dict['agent'])
     print(f'Restored from {params_path}')

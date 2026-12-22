@@ -93,6 +93,15 @@ class HierarchicalSolver:
                 raise ValueError(f"horizon_schedule={mode!r} needs subgoal_hold.enabled (it counts reached subgoals).")
             self._hold = None
 
+        deadline = getattr(config, 'planner_deadline', None)
+        if deadline is not None:
+            if deadline <= 0:
+                raise ValueError(f'planner_deadline must be positive, got {deadline}.')
+            if self._hold is not None:
+                raise ValueError('planner_deadline cannot be combined with subgoal_hold.')
+            if getattr(config, 'cap_horizon', False) or str(getattr(config, 'deadline_cost', 'off')) != 'off':
+                raise ValueError('planner_deadline cannot be combined with cap_horizon or deadline_cost.')
+
         warm_cfg = getattr(config, 'warm_start', None)
         self._warm_plans = {}
         if warm_cfg is not None and warm_cfg.enabled:
@@ -819,11 +828,32 @@ class HierarchicalSolver:
         *,
         eval_budget: int,
     ) -> dict[int, list[int]]:
-        """Build recursive per-level horizon schedules for one evaluation."""
+        """Build per-level horizon schedules for one evaluation: one countdown over the eval
+        budget, or with ``planner_deadline`` one per deadline-long stretch of it."""
         calls = num_planning_calls(
             eval_budget=int(eval_budget),
             replanning_interval=self._replanning_interval(),
         )
+        deadline = getattr(self._config, 'planner_deadline', None)
+        if deadline is None:
+            # Steps left at each call, for cap_horizon (refused together with planner_deadline).
+            left = [int(eval_budget) - call * self._replanning_interval() for call in range(calls)]
+            schedules = self._countdown_schedules(calls, steps_left=left)
+        else:
+            per_countdown = num_planning_calls(
+                eval_budget=int(deadline),
+                replanning_interval=self._replanning_interval(),
+            )
+            schedules = {level: [] for level in range(1, len(self.level_models) + 1)}
+            for start in range(0, calls, per_countdown):
+                countdown = self._countdown_schedules(min(per_countdown, calls - start))
+                for level, schedule in countdown.items():
+                    schedules[level] += schedule
+        return schedules
+
+    def _countdown_schedules(self, calls: int, steps_left: list[int] | None = None) -> dict[int, list[int]]:
+        """Build recursive per-level horizon schedules for one countdown of ``calls`` calls.
+        steps_left: env steps left at each call (needed by cap_horizon)."""
         schedules: dict[int, list[int]] = {}
         highest_level = len(self.level_models)
 
@@ -840,8 +870,9 @@ class HierarchicalSolver:
                     step = self._env_steps_per_step(level) if segments is None else segments.fixed_len
                     if step is None:
                         raise ValueError('cap_horizon needs top-level steps of one fixed length.')
-                    left = [eval_budget - call * self._replanning_interval() for call in range(calls)]
-                    schedules[level] = [min(h, max(1, -(-n // step))) for h, n in zip(schedules[level], left)]
+                    if steps_left is None:
+                        raise ValueError('cap_horizon needs the steps left at each call.')
+                    schedules[level] = [min(h, max(1, -(-n // step))) for h, n in zip(schedules[level], steps_left)]
                 continue
 
             upper_schedule = schedules[level + 1]
