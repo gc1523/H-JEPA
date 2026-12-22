@@ -19,7 +19,8 @@ from stable_worldmodel.solver.solver import (
 from subgoal_hold import SubgoalHold
 
 HORIZON_SCHEDULES = ('time', 'progress', 'min')
-RULER_SEQUENCES = 64  # averaged to read time-scores (segment_horizon)
+RULER_SEQUENCES = 64  # averaged to read time-scores (segment_horizon, deadline_cost)
+DEADLINE_MODES = ('off', 'start', 'end')
 
 
 def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
@@ -103,12 +104,25 @@ class HierarchicalSolver:
 
         self._segment_horizon = bool(getattr(config, 'segment_horizon', False))
         time_cost = bool(getattr(config, 'time_cost', False))
+        top = len(self.level_models)
+        segments = getattr(self.level_models[-1], 'segment_model', None)
         if self._segment_horizon or time_cost:
-            top = len(self.level_models)
-            if getattr(self.level_models[-1], 'segment_model', None) is None:
+            if segments is None:
                 raise ValueError('segment_horizon and time_cost need a top level with a time head (top_level_model).')
             if top < 3 or self._hold is not None or self._warm_plans:
                 raise ValueError('segment_horizon and time_cost need 3+ levels, without subgoal_hold or warm_start.')
+        self._deadline = str(getattr(config, 'deadline_cost', 'off'))
+        if self._deadline not in DEADLINE_MODES:
+            raise ValueError(f'deadline_cost must be one of {DEADLINE_MODES}, got {self._deadline!r}.')
+        if self._deadline != 'off':
+            if time_cost or getattr(config, 'cap_horizon', False):
+                raise ValueError('deadline_cost cannot be combined with time_cost or cap_horizon.')
+            if top < 2:
+                raise ValueError('deadline_cost needs 2+ levels.')
+            if int(self._level_plan_config(top).cost_last_n) != 1:
+                raise ValueError('deadline_cost needs cost_last_n 1 at the top level.')
+        predicted_lengths = self._deadline != 'off' and segments is not None and segments.fixed_len is None
+        if self._segment_horizon or time_cost or predicted_lengths:
             # Random (normalised) actions lasting one step of the level below: the ruler that
             # relative time-scores are read against. The same sequences at every call.
             device = next(self.level_models[-1].parameters()).device
@@ -116,7 +130,18 @@ class HierarchicalSolver:
                 RULER_SEQUENCES, self._env_steps_per_step(top - 1), self._action_dim,
                 generator=torch.Generator().manual_seed(0),
             ).to(device)
-        self.level_solvers[len(self.level_models)].model.time_cost = time_cost
+        top_model = self.level_solvers[top].model
+        top_model.time_cost = time_cost
+        top_model.deadline = self._deadline
+        if self._deadline != 'off':
+            if predicted_lengths:
+                top_model.deadline_step_len = None
+                top_model.deadline_ruler = self._ruler
+                top_model.deadline_unit = self._env_steps_per_step(top - 1)
+            else:  # one length: fixed-length SegmentPredictor, or the original top level
+                top_model.deadline_step_len = (
+                    self._env_steps_per_step(top) if segments is None else segments.fixed_len
+                )
 
         for level in sorted(self.level_solvers):
             self.level_solvers[level].configure(
@@ -329,6 +354,10 @@ class HierarchicalSolver:
         level_info = dict(info_dict)
         level_info['embed_0'] = obs_embeddings[f'embed_{level}']
         level_info['action_cost_weight'] = level_cfg.action_cost_weight
+        deadline = self._deadline != 'off' and level == len(self.level_models)
+        if deadline:
+            call_idx = planning_call_index(replanning_interval=self._replanning_interval(), steps_taken=steps_taken)
+            level_info['steps_left'] = int(eval_budget) - call_idx * self._replanning_interval()
 
         if handoff is None:
             # No plan from the level above: this is the top level, or every level above
@@ -387,6 +416,19 @@ class HierarchicalSolver:
             eval_budget=eval_budget,
             **extra,
         )
+        if deadline:
+            index, ends = solver.model.pop_deadline_choices()
+            if len(index) != len(envs):
+                raise RuntimeError(f'expected one final cost per env ({len(envs)}), got {len(index)}.')
+            row = {env: i for i, env in enumerate(envs.tolist())}
+            record = solver.solve_records[-1]
+            record['steps_left'] = level_info['steps_left']
+            # Per env, for the returned plan: the scored latent (1 = first segment's end) and the
+            # predicted env steps at each segment's end. None: env not solved in this call.
+            record['deadline_index'] = [int(index[row[env]]) if env in row else None for env in range(self._n_envs)]
+            record['deadline_steps'] = [
+                [round(float(x), 2) for x in ends[row[env]]] if env in row else None for env in range(self._n_envs)
+            ]
         if warm:
             plans = self._warm_plans[level]
             for env in envs.tolist():
@@ -793,6 +835,13 @@ class HierarchicalSolver:
                     num_calls=calls,
                     configured_horizon=horizon,
                 )
+                if getattr(self._config, 'cap_horizon', False):
+                    segments = getattr(self.level_models[-1], 'segment_model', None)
+                    step = self._env_steps_per_step(level) if segments is None else segments.fixed_len
+                    if step is None:
+                        raise ValueError('cap_horizon needs top-level steps of one fixed length.')
+                    left = [eval_budget - call * self._replanning_interval() for call in range(calls)]
+                    schedules[level] = [min(h, max(1, -(-n // step))) for h, n in zip(schedules[level], left)]
                 continue
 
             upper_schedule = schedules[level + 1]
@@ -929,6 +978,8 @@ class LevelCostModel(nn.Module):
         self.upper_models = upper_models
         self.level = self.model.level
         self.time_cost = False  # config.time_cost, top level only
+        self.deadline = 'off'   # config.deadline_cost, top level only (set by the hierarchical solver)
+        self._deadline_choices = []  # per env batch: (scored index, segment ends) of each batch's best plan
 
     def rollout(self, info_dict: dict, action_candidates: torch.Tensor) -> dict:
         return self.model.rollout(info_dict, action_candidates)
@@ -952,6 +1003,15 @@ class LevelCostModel(nn.Module):
             goal_level=goal_level,
         )
 
+        if self.deadline != 'off':
+            if self.upper_models:
+                raise ValueError('deadline_cost applies to the top level only.')
+            # Keep the current state (index 0, which the criterion drops) and the chosen latent.
+            index, ends = self._deadline_index(pred_emb, action_candidates, int(info_dict['steps_left']))
+            chosen = pred_for_cost.gather(
+                2, index[..., None, None].expand(*index.shape, 1, pred_for_cost.shape[-1]))
+            pred_for_cost = torch.cat([pred_for_cost[:, :, :1], chosen], dim=2)
+
         cost_info = dict(info_dict)
         cost_info["predicted_embed_0"] = pred_for_cost
         cost = self.model.criterion(cost_info)
@@ -966,7 +1026,42 @@ class LevelCostModel(nn.Module):
                 pred_emb[..., :-1, :], self.model.action_embed(action_candidates.flatten(0, 1)).view(
                     *action_candidates.shape[:-1], -1))
             cost = cost * log_time.exp().sum(dim=-1)
+        if self.deadline != 'off' and not torch.is_grad_enabled():
+            # The solver's final, gradient-free costs pick the returned plan (lowest cost).
+            best = torch.argsort(cost, dim=1)[:, 0]
+            rows = torch.arange(len(best), device=best.device)
+            self._deadline_choices.append((index[rows, best].cpu(), ends[rows, best].cpu()))
         return cost
+
+    def _deadline_index(
+        self, pred_emb: torch.Tensor, action_candidates: torch.Tensor, steps_left: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per candidate plan: the index (1..H) of the predicted latent the cost scores, and the
+        predicted env steps at the end of each segment, (B, S) and (B, S, H)."""
+        b, s, h = action_candidates.shape[:3]
+        if self.deadline_step_len is not None:
+            lengths = pred_emb.new_full((b, s, h), float(self.deadline_step_len))
+        else:
+            segments = self.model.segment_model
+            states = pred_emb[..., :-1, :].detach().flatten(0, 2).float()
+            codes = action_candidates.detach().flatten(0, 2).to(states)
+            steps = segments.durations(states, codes, self.deadline_ruler)
+            # The same bounds as segment_horizon: one step of the level below to the longest
+            # trained segment.
+            steps = steps.clamp(1, segments.max_len / self.deadline_unit)
+            lengths = (steps * self.deadline_unit).view(b, s, h).to(pred_emb.dtype)
+        ends = lengths.cumsum(dim=-1)
+        if self.deadline == 'start':
+            index = (ends - lengths < steps_left).sum(dim=-1)
+        else:  # 'end'
+            index = (ends <= steps_left).sum(dim=-1)
+        return index.clamp(min=1), ends
+
+    def pop_deadline_choices(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Scored index and segment ends of the best plan per env, from the last solve's final
+        costs, in the order the envs were solved."""
+        choices, self._deadline_choices = self._deadline_choices, []
+        return torch.cat([c[0] for c in choices]), torch.cat([c[1] for c in choices])
 
     def _project_to_goal_space(
         self,

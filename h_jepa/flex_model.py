@@ -56,15 +56,27 @@ class SegmentPredictor(nn.Module):
         return self.time_head(torch.cat([states, macro], dim=-1)).squeeze(-1)
 
     @torch.no_grad()
+    def _ruler_embeddings(self, ruler: torch.Tensor) -> torch.Tensor:
+        """(R, D) embedded macro-actions of the (R, L, A) ruler sequences. They do not depend on
+        the state, so they are computed once per ruler tensor (planning only: the weights must not change)."""
+        cached = getattr(self, "_ruler_cache", None)
+        if cached is not None and cached[0] is ruler:
+            return cached[1]
+        r, length = len(ruler), ruler.size(1)
+        actions = ruler.new_zeros(r, 1, self.max_len, ruler.size(2))
+        actions[:, 0, :length] = ruler
+        lengths = torch.full((r, 1), length, device=ruler.device)
+        rulers = self.action_embed(self.macro_actions(actions, lengths))[:, 0]
+        self._ruler_cache = (ruler, rulers)
+        return rulers
+
+    @torch.no_grad()
     def durations(self, states: torch.Tensor, codes: torch.Tensor, ruler: torch.Tensor) -> torch.Tensor:
         """(N,) how many times longer than ``ruler`` the segments with these (N, macro_dim) codes
         take from the (N, D) states. ruler: (R, L, A) raw action sequences of one common length,
         scored from the same states and averaged."""
-        n, r, length = len(states), len(ruler), ruler.size(1)
-        actions = ruler.new_zeros(r, 1, self.max_len, ruler.size(2))
-        actions[:, 0, :length] = ruler
-        lengths = torch.full((r, 1), length, device=ruler.device)
-        rulers = self.action_embed(self.macro_actions(actions, lengths))[:, 0]           # (R, D)
+        n, r = len(states), len(ruler)
+        rulers = self._ruler_embeddings(ruler)                                           # (R, D)
         unit = self.log_time(states[:, None].expand(n, r, -1), rulers[None].expand(n, r, -1)).mean(1)
         # one step, as the embedder expects a time axis
         return (self.log_time(states, self.action_embed(codes[:, None])[:, 0]) - unit).exp()

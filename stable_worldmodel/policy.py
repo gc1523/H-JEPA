@@ -141,6 +141,16 @@ class HierarchicalPlanConfig:
             length), instead of one fixed top-level step. Needs a flex_model.SegmentPredictor.
         time_cost: The top level minimises (distance to its goal) x (predicted duration of the
             whole plan) instead of the distance alone. Same requirement.
+        cap_horizon: The top level never plans past the step limit: its horizon is at most the
+            steps left divided by the length of one of its steps, rounded up. Needs top-level
+            steps of one fixed length.
+        deadline_cost: Which predicted top-level latent the cost scores, given the steps left.
+            'off' (baseline): the last one. 'start': the end of the last segment that starts
+            before the step limit. 'end': the end of the last segment that finishes within it
+            (the first segment if none does). Segment lengths are predicted per candidate plan
+            (fixed-length top levels: their one length), so for fixed lengths 'start' scores
+            the same latent as cap_horizon. Needs cost_last_n 1 at the top level, and neither
+            time_cost nor cap_horizon.
     """
 
     receding_horizon: int
@@ -151,6 +161,8 @@ class HierarchicalPlanConfig:
     warm_start: WarmStartConfig = WarmStartConfig()
     segment_horizon: bool = False
     time_cost: bool = False
+    cap_horizon: bool = False
+    deadline_cost: str = 'off'
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')
