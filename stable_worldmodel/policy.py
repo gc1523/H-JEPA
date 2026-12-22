@@ -151,6 +151,13 @@ class HierarchicalPlanConfig:
             (fixed-length top levels: their one length), so for fixed lengths 'start' scores
             the same latent as cap_horizon. Needs cost_last_n 1 at the top level, and neither
             time_cost nor cap_horizon.
+        top_countdown: How the top level's horizon changes over an episode. 'calls'
+            (baseline): it counts down with the number of planning calls left. 'none': the
+            configured horizon at every call. 'steps': the configured horizon, cut to the steps
+            left divided by the shortest top-level step (rounded up), so only segments that
+            cannot start before the step limit are dropped. 'none' and 'steps' need
+            deadline_cost 'start' or 'end', and neither planner_deadline, cap_horizon,
+            subgoal_hold, warm_start nor time_cost.
         planner_deadline: Env steps the horizon countdown is spread over, when shorter than
             the eval budget. If the goal is not reached by then, the countdown restarts over
             the next ``planner_deadline`` steps, or the steps left if fewer. None (baseline):
@@ -167,6 +174,7 @@ class HierarchicalPlanConfig:
     time_cost: bool = False
     cap_horizon: bool = False
     deadline_cost: str = 'off'
+    top_countdown: str = 'calls'
     planner_deadline: int | None = None
 
     def __getattr__(self, name: str) -> PlanConfig:

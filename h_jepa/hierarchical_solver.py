@@ -21,6 +21,7 @@ from subgoal_hold import SubgoalHold
 HORIZON_SCHEDULES = ('time', 'progress', 'min')
 RULER_SEQUENCES = 64  # averaged to read time-scores (segment_horizon, deadline_cost)
 DEADLINE_MODES = ('off', 'start', 'end')
+TOP_COUNTDOWN_MODES = ('calls', 'none', 'steps')
 
 
 def build_hierarchical_solver(cfg: Any, model: Any) -> "HierarchicalSolver":
@@ -92,6 +93,28 @@ class HierarchicalSolver:
             if mode != 'time':
                 raise ValueError(f"horizon_schedule={mode!r} needs subgoal_hold.enabled (it counts reached subgoals).")
             self._hold = None
+
+        top_countdown = str(getattr(config, 'top_countdown', 'calls'))
+        if top_countdown not in TOP_COUNTDOWN_MODES:
+            raise ValueError(f'top_countdown must be one of {TOP_COUNTDOWN_MODES}, got {top_countdown!r}.')
+        if top_countdown != 'calls':
+            name = f'top_countdown={top_countdown!r}'
+            if str(getattr(config, 'deadline_cost', 'off')) not in ('start', 'end'):
+                raise ValueError(f"{name} needs deadline_cost 'start' or 'end': nothing else tells the top level "
+                                 'the step limit.')
+            if getattr(config, 'planner_deadline', None) is not None:
+                raise ValueError(f'{name} cannot be combined with planner_deadline (it restarts the call countdown).')
+            if getattr(config, 'cap_horizon', False):
+                raise ValueError(f'{name} cannot be combined with cap_horizon.')
+            if self._hold is not None:
+                raise ValueError(f'{name} cannot be combined with subgoal_hold (hold schedules read the countdown).')
+            warm_cfg = getattr(config, 'warm_start', None)
+            if warm_cfg is not None and warm_cfg.enabled:
+                raise ValueError(f'{name} cannot be combined with warm_start.')
+            if getattr(config, 'time_cost', False):
+                raise ValueError(f'{name} cannot be combined with time_cost.')
+            if top_countdown == 'none' and int(self._level_plan_config(len(self.level_models)).horizon) == 1:
+                raise ValueError(f'{name} needs a top-level horizon above 1 (at 1 the top level is always skipped).')
 
         deadline = getattr(config, 'planner_deadline', None)
         if deadline is not None:
@@ -438,6 +461,12 @@ class HierarchicalSolver:
             record['deadline_steps'] = [
                 [round(float(x), 2) for x in ends[row[env]]] if env in row else None for env in range(self._n_envs)
             ]
+            if getattr(self._config, 'top_countdown', 'calls') != 'calls':
+                # Per env: predicted env steps to the end of the scored segment.
+                record['deadline_reach'] = [
+                    round(float(ends[row[env]][int(index[row[env]]) - 1]), 2) if env in row else None
+                    for env in range(self._n_envs)
+                ]
         if warm:
             plans = self._warm_plans[level]
             for env in envs.tolist():
@@ -851,9 +880,24 @@ class HierarchicalSolver:
                     schedules[level] += schedule
         return schedules
 
+    def _shortest_top_step(self) -> int:
+        """Env steps of the shortest step the top level can take: its one length (original top
+        level or fixed-length SegmentPredictor), else one step of the level below (the lower
+        bound on predicted segments in _deadline_index and _segment_steps)."""
+        top = len(self.level_models)
+        segments = getattr(self.level_models[-1], 'segment_model', None)
+        if segments is None:
+            return self._env_steps_per_step(top)
+        if segments.fixed_len is not None:
+            return int(segments.fixed_len)
+        return self._env_steps_per_step(top - 1)
+
     def _countdown_schedules(self, calls: int, steps_left: list[int] | None = None) -> dict[int, list[int]]:
         """Build recursive per-level horizon schedules for one countdown of ``calls`` calls.
-        steps_left: env steps left at each call (needed by cap_horizon)."""
+        steps_left: env steps left at each call (needed by cap_horizon and top_countdown='steps').
+        The top level counts down over the calls (top_countdown 'calls'), keeps its horizon
+        ('none'), or keeps it as long as that many of its shortest steps fit in the steps left
+        ('steps'). Lower levels count down once the level above reaches horizon 1."""
         schedules: dict[int, list[int]] = {}
         highest_level = len(self.level_models)
 
@@ -861,6 +905,16 @@ class HierarchicalSolver:
             level_cfg = self._level_plan_config(level)
             horizon = level_cfg.horizon
             if level == highest_level:
+                top_countdown = getattr(self._config, 'top_countdown', 'calls')
+                if top_countdown == 'none':
+                    schedules[level] = [int(horizon)] * calls
+                    continue
+                if top_countdown == 'steps':
+                    if steps_left is None:
+                        raise ValueError("top_countdown='steps' needs the steps left at each call.")
+                    step = self._shortest_top_step()
+                    schedules[level] = [min(int(horizon), max(1, -(-n // step))) for n in steps_left]
+                    continue
                 schedules[level] = decreasing_horizon_schedule(
                     num_calls=calls,
                     configured_horizon=horizon,

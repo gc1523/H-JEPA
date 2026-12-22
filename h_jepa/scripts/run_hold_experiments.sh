@@ -60,11 +60,14 @@ sys.exit(f"{sys.argv[2]} not found in {sys.argv[1]}") if value is None else prin
     "$REPO/h_jepa/config/eval/${1}_l3.yaml" "$2"
 }
 
-# The variant inside any wrappers that work on every variant (cap_, dl_, dlend_).
+# The variant inside any wrappers that work on every variant (cap_, dl_, dlend_, nc_, ncs_).
 base_variant() {
   local v=$1
   while :; do
-    case "$v" in cap_*) v=${v#cap_} ;; dl_*) v=${v#dl_} ;; dlend_*) v=${v#dlend_} ;; *) echo "$v"; return ;; esac
+    case "$v" in
+      cap_*) v=${v#cap_} ;; dl_*) v=${v#dl_} ;; dlend_*) v=${v#dlend_} ;; nc_*) v=${v#nc_} ;; ncs_*) v=${v#ncs_} ;;
+      *) echo "$v"; return ;;
+    esac
   done
 }
 
@@ -98,6 +101,10 @@ variant_overrides() {
                    echo "$inner +hierarchical_plan_config.deadline_cost=start" ;; # top level scores the last segment starting before the step limit
     dlend_*)       inner=$(variant_overrides "${1#dlend_}") || return 1
                    echo "$inner +hierarchical_plan_config.deadline_cost=end" ;; # ... the last segment ending within it
+    nc_*)          inner=$(variant_overrides "${1#nc_}") || return 1
+                   echo "$inner +hierarchical_plan_config.top_countdown=none" ;; # top level keeps its horizon at every call (needs dl_ or dlend_)
+    ncs_*)         inner=$(variant_overrides "${1#ncs_}") || return 1
+                   echo "$inner +hierarchical_plan_config.top_countdown=steps" ;; # ... cut only to the segments that can start before the step limit
     long_*)        # top_<run> looking twice as far ahead as the env's level-3 config: FourRoom 12 x 20 steps
                    # (the reach of 6 segments of 40), AntMaze 10 x 20 (as ahead10)
                    inner=$(variant_overrides "top_${1#long_}") || return 1
@@ -128,6 +135,11 @@ for env in $ENVS; do
   for variant in $VARIANTS; do
     for seed in $SEEDS; do
       overrides=$(variant_overrides "$variant") || exit 1
+      case "$overrides" in *top_countdown=*)  # the planner refuses it otherwise, but only once the run starts
+        case "$overrides" in *deadline_cost=start*|*deadline_cost=end*) ;;
+          *) echo "$variant: nc_/ncs_ need dl_ or dlend_ (e.g. nc_dl_seg_flexm8bal)" >&2; exit 1 ;;
+        esac ;;
+      esac
       for o in $overrides; do  # a retrained top level must exist for every seed
         case "$o" in +top_level_model=*)
           for f in model.pt prior.pt; do

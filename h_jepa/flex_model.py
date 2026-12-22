@@ -2,7 +2,8 @@
 
 Same architecture as the released level-3 predictors, with two differences: the macro-action
 encoder reads the raw actions of a segment (so it works for any length), and a small head scores
-how long the segment takes. Scores are only trained against each other.
+how long the segment takes. By default (time_mode "ratio") scores are only trained against each
+other; with time_mode "absolute" the head predicts the log of the segment's length in env steps.
 
 The default sizes (depth 4, 8 heads, feed-forward 1024, width = latent size) are those of the
 released FourRoom level 3, whose latents have 192 numbers. The released AntMaze level 3 has depth
@@ -20,17 +21,23 @@ from models.predictors.predictors import ARPredictor
 
 # Number of consecutive segments per training sample (the released models use 3 as well).
 HISTORY = 3
+# What the time head is trained to predict: "ratio", log time-scores whose differences are the log
+# ratios of segment durations (no unit); "absolute", the log duration in env steps.
+TIME_MODES = ("ratio", "absolute")
 
 
 class SegmentPredictor(nn.Module):
     def __init__(self, embed_dim: int, action_dim: int, max_len: int, macro_dim: int = 4,
                  depth: int = 4, heads: int = 8, mlp_dim: int = 1024, dropout: float = 0.1,
-                 time_shapes_code: bool = False, width: int | None = None):
+                 time_shapes_code: bool = False, width: int | None = None, time_mode: str = "ratio"):
         super().__init__()
+        if time_mode not in TIME_MODES:
+            raise ValueError(f"time_mode must be one of {TIME_MODES}, got {time_mode!r}")
         self.config = dict(embed_dim=embed_dim, action_dim=action_dim, max_len=max_len, macro_dim=macro_dim,
                            depth=depth, heads=heads, mlp_dim=mlp_dim, dropout=dropout,
-                           time_shapes_code=time_shapes_code, width=width)
+                           time_shapes_code=time_shapes_code, width=width, time_mode=time_mode)
         self.max_len = int(max_len)
+        self.time_mode = time_mode
         # Whether the time loss may change the macro-action code, or only read it.
         self.time_shapes_code = time_shapes_code
         self.action_encoder = SequenceEncoder(output_dim=macro_dim, input_dim=action_dim, max_chunk=max_len)
@@ -56,8 +63,9 @@ class SegmentPredictor(nn.Module):
         return self.predictor(states, macro), self.log_time(states, time_input)
 
     def log_time(self, states: torch.Tensor, macro: torch.Tensor) -> torch.Tensor:
-        """(..., D) start states and embedded macro-actions -> (...) log time-scores. Only
-        differences between scores mean anything."""
+        """(..., D) start states and embedded macro-actions -> (...) log time-scores. In "ratio"
+        mode only differences between scores mean anything; in "absolute" mode a score is the log
+        duration in env steps."""
         return self.time_head(torch.cat([states, macro], dim=-1)).squeeze(-1)
 
     @torch.no_grad()
@@ -79,7 +87,10 @@ class SegmentPredictor(nn.Module):
     def durations(self, states: torch.Tensor, codes: torch.Tensor, ruler: torch.Tensor) -> torch.Tensor:
         """(N,) how many times longer than ``ruler`` the segments with these (N, macro_dim) codes
         take from the (N, D) states. ruler: (R, L, A) raw action sequences of one common length,
-        scored from the same states and averaged."""
+        scored from the same states and averaged. In "absolute" mode the predicted env steps are
+        divided by the ruler's length L; its actions are not used."""
+        if self.time_mode == "absolute":
+            return self.log_time(states, self.action_embed(codes[:, None])[:, 0]).exp() / ruler.size(1)
         n, r = len(states), len(ruler)
         rulers = self._ruler_embeddings(ruler)                                           # (R, D)
         unit = self.log_time(states[:, None].expand(n, r, -1), rulers[None].expand(n, r, -1)).mean(1)
@@ -93,6 +104,17 @@ def time_ratio_loss(log_score: torch.Tensor, lengths: torch.Tensor) -> torch.Ten
     target = lengths.to(log_score.dtype).log()
     error = (log_score - log_score.mean(1, keepdim=True)) - (target - target.mean(1, keepdim=True))
     return error.square().mean()
+
+
+def absolute_time_loss(log_score: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+    """Squared error of log durations in env steps. Equals time_ratio_loss plus the squared mean
+    error of each sample, so the two losses are on the same scale."""
+    return (log_score - lengths.to(log_score.dtype).log()).square().mean()
+
+
+def time_loss(log_score: torch.Tensor, lengths: torch.Tensor, time_mode: str) -> torch.Tensor:
+    """The time head's training loss for the given time_mode."""
+    return absolute_time_loss(log_score, lengths) if time_mode == "absolute" else time_ratio_loss(log_score, lengths)
 
 
 def segment_actions(actions: torch.Tensor, starts: torch.Tensor, max_len: int) -> torch.Tensor:

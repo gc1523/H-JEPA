@@ -4,6 +4,10 @@
   --mode flex    segment lengths drawn uniformly from {unit, 2 unit, ..., max_len}
   --mode fixed   every segment is fixed_len steps long, as in the released model
 
+--time-mode (flex only) picks what the time head learns: "ratio" (default) log duration ratios
+between the segments of a sample, with no unit; "absolute" the log duration in env steps, with the
+head's output bias started at the mean log length the sampler draws.
+
 Each sample is 3 consecutive segments of one episode, trained with teacher forcing like the
 released level 3. Optimiser settings follow the released config; 46,000 steps of 128 samples is
 about the released FourRoom model's number of updates. Episodes too short for 3 segments of the
@@ -25,7 +29,8 @@ from pathlib import Path
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from flex_model import HISTORY, SegmentPredictor, save_model, segment_actions, time_ratio_loss  # noqa: E402
+from flex_model import (HISTORY, TIME_MODES, SegmentPredictor, save_model, segment_actions,  # noqa: E402
+                        time_loss, time_ratio_loss)
 
 
 class SegmentSampler:
@@ -117,15 +122,19 @@ class LengthBalance:
 def validate(model, sampler: SegmentSampler, batches: int = 40) -> dict:
     model.eval()
     generator = torch.Generator(sampler.device).manual_seed(0)
-    error = copy = time_loss = 0.0
+    error = copy = duration = ratio = 0.0
     for _ in range(batches):
         z, target, actions, lengths = sampler.sample(512, generator)
         pred, score = model(z, actions, lengths)
         error += (pred.float() - target).square().mean().item() / batches
         copy += (z - target).square().mean().item() / batches
-        time_loss += time_ratio_loss(score.float(), lengths).item() / batches
+        duration += time_loss(score.float(), lengths, model.time_mode).item() / batches
+        ratio += time_ratio_loss(score.float(), lengths).item() / batches
     model.train()
-    return {"val_mse": error, "val_mse_no_motion": copy, "val_time": time_loss}
+    out = {"val_mse": error, "val_mse_no_motion": copy, "val_time": duration}
+    if model.time_mode != "ratio":   # the ratio part as well, comparable across time modes
+        out["val_time_ratio"] = ratio
+    return out
 
 
 def main():
@@ -153,9 +162,13 @@ def main():
                         help="weight the prediction loss so every segment length counts equally")
     parser.add_argument("--time-shapes-code", action="store_true",
                         help="let the time loss also train the macro-action encoder")
+    parser.add_argument("--time-mode", choices=TIME_MODES, default="ratio",
+                        help="time head target: log duration ratios within a sample (ratio) or log env steps (absolute)")
     args = parser.parse_args()
     if args.max_len % args.unit or args.fixed_len % args.unit or args.fixed_len > args.max_len:
         raise ValueError("max-len and fixed-len must be multiples of unit, and fixed-len <= max-len")
+    if args.mode == "fixed" and args.time_mode != "ratio":
+        raise ValueError("--time-mode only applies to --mode flex (a fixed-length model's time head is not trained)")
     if (args.out / "model.pt").exists():
         print(f"{args.out}/model.pt exists, nothing to do")
         return
@@ -178,7 +191,11 @@ def main():
 
     model = SegmentPredictor(train.latents.size(1), train.actions.size(1), args.max_len, macro_dim=args.macro_dim,
                              depth=args.depth, heads=args.heads, mlp_dim=args.mlp_dim, width=args.width,
-                             time_shapes_code=args.time_shapes_code).cuda()
+                             time_shapes_code=args.time_shapes_code, time_mode=args.time_mode).cuda()
+    if args.time_mode == "absolute":
+        # Start from the mean log length of the sampled segments, as the ratio loss has no offset to learn.
+        with torch.no_grad():
+            model.time_head[-1].bias.fill_(torch.arange(args.unit, args.max_len + 1, args.unit).double().log().mean().item())
     print(f"predictor parameters {sum(p.numel() for p in model.parameters())}", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-3)
     warmup = max(1, args.steps // 100)
@@ -196,7 +213,7 @@ def main():
         error = (pred.float() - target).square().mean(-1)  # (B, T)
         loss_pred = error.mean()                            # logged unweighted
         fit = loss_pred if balance is None else (error * balance.weights(error.detach(), lengths)).mean()
-        loss_time = time_ratio_loss(score.float(), lengths)
+        loss_time = time_loss(score.float(), lengths, args.time_mode)
         # With one fixed length there are no ratios to learn.
         loss = fit + (0.0 if fixed_len else args.time_weight) * loss_time
         optimizer.zero_grad(set_to_none=True)
@@ -207,6 +224,8 @@ def main():
         if step % max(1, args.steps // 20) == 0 or step == 200:
             row = {"step": step, "train_mse": loss_pred.item(), "train_time": loss_time.item(),
                    "steps_per_s": step / (time.time() - t0)}
+            if args.time_mode != "ratio":
+                row["train_time_ratio"] = time_ratio_loss(score.float(), lengths).item()
             # Training alone, without the time spent validating (for planning compute budgets).
             row["train_steps_per_s"] = step / (time.time() - t0 - val_seconds)
             if balance is not None:   # running mean error per length, in steps

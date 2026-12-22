@@ -34,6 +34,8 @@
 #   flexm8bal         flexm8 with every segment length weighted equally in the loss (--length-balance)
 #   flexm8deep        flexm8 with 6 predictor layers instead of 4
 #   flexm8baldeep     both
+#   flexm8balabs      flexm8bal with a time head that predicts log env steps (--time-mode absolute)
+#                     instead of unit-free duration ratios
 # The segment test runs if SEGMENT_TEST=1 (the FourRoom default); it uses flex_s* and fixed_s* only.
 # Submit from the repo root. Finished caches and models are skipped, so a job can be resubmitted.
 set -euo pipefail
@@ -133,6 +135,7 @@ run_args() {
     flexm8bal)     echo "--mode flex --macro-dim 8 --length-balance" ;;
     flexm8deep)    echo "--mode flex --macro-dim 8 --depth 6" ;;
     flexm8baldeep) echo "--mode flex --macro-dim 8 --length-balance --depth 6" ;;
+    flexm8balabs)  echo "--mode flex --macro-dim 8 --length-balance --time-mode absolute" ;;
     *) echo "unknown run $1" >&2; return 1 ;;
   esac
 }

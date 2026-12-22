@@ -13,6 +13,8 @@ checkpoint: the model's unit (env steps per level-1 step) times the strides of l
 Usage (from h_jepa/): python scripts/duration_check.py --val <val.pt> --models <dir> [<dir> ...]
          [--ckpt <object.ckpt>] [--json out.json]
 Each dir holds model.pt of a model trained on that cache's checkpoint; fixed-length models are skipped.
+Models of either time mode (train_flex.py --time-mode) are read through the same durations() call
+the planner uses; an "absolute" model ignores the ruler's actions and only uses its length.
 """
 
 import argparse
@@ -57,7 +59,7 @@ def check(model, info: dict, cache: dict, ruler_len: int, samples: int, within: 
                 "median_predicted": float(np.median(p)),
                 f"within_{within:g}_unclamped": float(np.mean(np.abs(r - t) <= within))}
 
-    out = {"ruler_len": ruler_len, "all": summary(np.ones_like(true, dtype=bool))}
+    out = {"ruler_len": ruler_len, "time_mode": model.time_mode, "all": summary(np.ones_like(true, dtype=bool))}
     out["by_length"] = {int(n): summary(true == n) for n in np.unique(true)}
     return out
 
@@ -84,7 +86,7 @@ def main():
         result = check(model, info, cache, ruler_len, args.samples, args.within)
         results[str(path)] = result
         a = result["all"]
-        print(f"{path}: ruler {ruler_len} steps, within {args.within:g} steps {a[f'within_{args.within:g}']:.3f} "
+        print(f"{path}: time mode {model.time_mode}, ruler {ruler_len} steps, within {args.within:g} steps {a[f'within_{args.within:g}']:.3f} "
               f"(unclamped {a[f'within_{args.within:g}_unclamped']:.3f}), median relative error "
               f"{a['median_rel_error']:.3f}")
         print("  by length (within / median prediction): " + ", ".join(
