@@ -1,6 +1,7 @@
 
 """Hierarchical planner: one gradient solver per level of a hierarchical world model, planned top-down."""
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -59,6 +60,7 @@ class HierarchicalSolver:
         self._n_envs: int | None = None
         self._action_dim: int | None = None
         self._config: Any = None
+        self._clock_scale: float | None = None  # config.clock_scale
 
         # Subgoal reliability log (config.log_subgoals): finished records, and the subgoals
         # still being tracked against later observations as (record, subgoal latent, lower
@@ -115,6 +117,15 @@ class HierarchicalSolver:
                 raise ValueError(f'{name} cannot be combined with time_cost.')
             if top_countdown == 'none' and int(self._level_plan_config(len(self.level_models)).horizon) == 1:
                 raise ValueError(f'{name} needs a top-level horizon above 1 (at 1 the top level is always skipped).')
+
+        self._clock_scale = getattr(config, 'clock_scale', None)
+        if self._clock_scale is not None:
+            self._clock_scale = float(self._clock_scale)
+            if not self._clock_scale > 0:
+                raise ValueError(f'clock_scale must be positive, got {self._clock_scale}.')
+            if str(getattr(config, 'deadline_cost', 'off')) not in ('start', 'end'):
+                raise ValueError("clock_scale needs deadline_cost 'start' or 'end': only they compare the steps "
+                                 'left with predicted durations.')
 
         deadline = getattr(config, 'planner_deadline', None)
         if deadline is not None:
@@ -390,6 +401,9 @@ class HierarchicalSolver:
         if deadline:
             call_idx = planning_call_index(replanning_interval=self._replanning_interval(), steps_taken=steps_taken)
             level_info['steps_left'] = int(eval_budget) - call_idx * self._replanning_interval()
+            if self._clock_scale is not None:
+                # The same budget in the clock of the predicted durations it is compared with.
+                level_info['steps_left_model'] = level_info['steps_left'] * self._clock_scale
 
         if handoff is None:
             # No plan from the level above: this is the top level, or every level above
@@ -455,6 +469,8 @@ class HierarchicalSolver:
             row = {env: i for i, env in enumerate(envs.tolist())}
             record = solver.solve_records[-1]
             record['steps_left'] = level_info['steps_left']
+            if 'steps_left_model' in level_info:
+                record['steps_left_model'] = level_info['steps_left_model']
             # Per env, for the returned plan: the scored latent (1 = first segment's end) and the
             # predicted env steps at each segment's end. None: env not solved in this call.
             record['deadline_index'] = [int(index[row[env]]) if env in row else None for env in range(self._n_envs)]
@@ -913,6 +929,8 @@ class HierarchicalSolver:
                     if steps_left is None:
                         raise ValueError("top_countdown='steps' needs the steps left at each call.")
                     step = self._shortest_top_step()
+                    if self._clock_scale is not None:  # steps left in the clock of the top level's steps
+                        steps_left = [math.ceil(n * self._clock_scale) for n in steps_left]
                     schedules[level] = [min(int(horizon), max(1, -(-n // step))) for n in steps_left]
                     continue
                 schedules[level] = decreasing_horizon_schedule(
@@ -1092,7 +1110,9 @@ class LevelCostModel(nn.Module):
             if self.upper_models:
                 raise ValueError('deadline_cost applies to the top level only.')
             # Keep the current state (index 0, which the criterion drops) and the chosen latent.
-            index, ends = self._deadline_index(pred_emb, action_candidates, int(info_dict['steps_left']))
+            steps_left = (float(info_dict['steps_left_model']) if 'steps_left_model' in info_dict
+                          else int(info_dict['steps_left']))
+            index, ends = self._deadline_index(pred_emb, action_candidates, steps_left)
             chosen = pred_for_cost.gather(
                 2, index[..., None, None].expand(*index.shape, 1, pred_for_cost.shape[-1]))
             pred_for_cost = torch.cat([pred_for_cost[:, :, :1], chosen], dim=2)
@@ -1119,7 +1139,7 @@ class LevelCostModel(nn.Module):
         return cost
 
     def _deadline_index(
-        self, pred_emb: torch.Tensor, action_candidates: torch.Tensor, steps_left: int,
+        self, pred_emb: torch.Tensor, action_candidates: torch.Tensor, steps_left: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Per candidate plan: the index (1..H) of the predicted latent the cost scores, and the
         predicted env steps at the end of each segment, (B, S) and (B, S, H)."""

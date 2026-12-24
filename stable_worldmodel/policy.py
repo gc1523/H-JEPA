@@ -162,6 +162,10 @@ class HierarchicalPlanConfig:
             the eval budget. If the goal is not reached by then, the countdown restarts over
             the next ``planner_deadline`` steps, or the steps left if fewer. None (baseline):
             one countdown over the whole eval budget.
+        clock_scale: Model-clock steps per env step, given to the planner. Where the steps
+            left meet predicted top-level durations (deadline_cost, top_countdown 'steps'),
+            the steps left are multiplied by it. None (baseline): 1, with no conversion.
+            Lower levels and segment_horizon are unchanged. Needs deadline_cost 'start' or 'end'.
     """
 
     receding_horizon: int
@@ -176,6 +180,7 @@ class HierarchicalPlanConfig:
     deadline_cost: str = 'off'
     top_countdown: str = 'calls'
     planner_deadline: int | None = None
+    clock_scale: float | None = None
 
     def __getattr__(self, name: str) -> PlanConfig:
         index = name.removeprefix('level')

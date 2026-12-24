@@ -13,6 +13,10 @@ def _optional_int(value) -> int | None:
     return None if value is None else int(value)
 
 
+def _optional_float(value) -> float | None:
+    return None if value is None else float(value)
+
+
 def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConfig:
     """Build HierarchicalPlanConfig from hierarchical_plan_config section."""
     hp_cfg = cfg.hierarchical_plan_config
@@ -49,6 +53,7 @@ def _build_hierarchical_plan_config(cfg: DictConfig) -> swm.HierarchicalPlanConf
         deadline_cost=str(hp_cfg.get('deadline_cost', 'off')),
         top_countdown=str(hp_cfg.get('top_countdown', 'calls')),
         planner_deadline=_optional_int(hp_cfg.get('planner_deadline', None)),
+        clock_scale=_optional_float(hp_cfg.get('clock_scale', None)),
     )
 
 

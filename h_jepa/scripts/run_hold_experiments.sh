@@ -60,12 +60,13 @@ sys.exit(f"{sys.argv[2]} not found in {sys.argv[1]}") if value is None else prin
     "$REPO/h_jepa/config/eval/${1}_l3.yaml" "$2"
 }
 
-# The variant inside any wrappers that work on every variant (cap_, dl_, dlend_, nc_, ncs_).
+# The variant inside any wrappers that work on every variant (cap_, dl_, dlend_, nc_, ncs_, clkg<pct>_).
 base_variant() {
   local v=$1
   while :; do
     case "$v" in
       cap_*) v=${v#cap_} ;; dl_*) v=${v#dl_} ;; dlend_*) v=${v#dlend_} ;; nc_*) v=${v#nc_} ;; ncs_*) v=${v#ncs_} ;;
+      clkg[0-9]*_*) v=${v#clkg*_} ;;
       *) echo "$v"; return ;;
     esac
   done
@@ -105,6 +106,11 @@ variant_overrides() {
                    echo "$inner +hierarchical_plan_config.top_countdown=none" ;; # top level keeps its horizon at every call (needs dl_ or dlend_)
     ncs_*)         inner=$(variant_overrides "${1#ncs_}") || return 1
                    echo "$inner +hierarchical_plan_config.top_countdown=steps" ;; # ... cut only to the segments that can start before the step limit
+    clkg[0-9]*_*)  value=${1#clkg}; value=${value%%_*}   # planner told the clock: <pct>/100 model-clock steps per env step
+                   case "$value" in *[!0-9]*|'') echo "$1: clkg<pct>_ needs digits, e.g. clkg200_" >&2; return 1 ;; esac
+                   [ "$((10#$value))" -gt 0 ] || { echo "$1: clkg<pct>_ needs pct > 0" >&2; return 1; }
+                   inner=$(variant_overrides "${1#clkg*_}") || return 1
+                   echo "$inner +hierarchical_plan_config.clock_scale=$(awk -v p="$value" 'BEGIN { print p / 100 }')" ;; # (needs dl_ or dlend_)
     long_*)        # top_<run> looking twice as far ahead as the env's level-3 config: FourRoom 12 x 20 steps
                    # (the reach of 6 segments of 40), AntMaze 10 x 20 (as ahead10)
                    inner=$(variant_overrides "top_${1#long_}") || return 1
@@ -138,6 +144,11 @@ for env in $ENVS; do
       case "$overrides" in *top_countdown=*)  # the planner refuses it otherwise, but only once the run starts
         case "$overrides" in *deadline_cost=start*|*deadline_cost=end*) ;;
           *) echo "$variant: nc_/ncs_ need dl_ or dlend_ (e.g. nc_dl_seg_flexm8bal)" >&2; exit 1 ;;
+        esac ;;
+      esac
+      case "$overrides" in *clock_scale=*)  # likewise
+        case "$overrides" in *deadline_cost=start*|*deadline_cost=end*) ;;
+          *) echo "$variant: clkg<pct>_ needs dl_ or dlend_ (e.g. clkg200_dl_seg_flexm8bal)" >&2; exit 1 ;;
         esac ;;
       esac
       for o in $overrides; do  # a retrained top level must exist for every seed
